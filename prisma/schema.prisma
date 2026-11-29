@@ -231,10 +231,16 @@ model AuditEvent {
 /// path, keep `scope_key` immutable, and refuse DELETE and TRUNCATE, so one
 /// statement cannot rewind the head. The external anchor lives outside the
 /// database (`npm run audit:verify`); Prisma cannot model either.
+/// Migration 0028 (D-90) adds `floor_seq`: every sequence below it left through
+/// an approved partition drop, so verification starts there instead of
+/// reporting a break after a legitimate purge. The guard keeps it monotonic and
+/// only the purge function moves it.
 model AuditChain {
   scopeKey  String   @id @map("scope_key") @db.VarChar(80)
   lastSeq   BigInt   @map("last_seq")
   lastHash  String?  @map("last_hash") @db.Char(64)
+  /// Lowest retained chain sequence; 1 until retention drops old partitions.
+  floorSeq  BigInt   @default(1) @map("floor_seq")
   updatedAt DateTime @updatedAt @map("updated_at")
 
   @@map("audit_chains")

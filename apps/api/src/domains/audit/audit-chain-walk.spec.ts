@@ -34,8 +34,13 @@ const BASE = {
   createdAt: new Date('2026-11-28T10:00:00.000Z'),
 };
 
-function sealed(seq: bigint, prevHash: string | null, id: string) {
-  const row = { ...BASE, id };
+function sealed(
+  seq: bigint,
+  prevHash: string | null,
+  id: string,
+  createdAt: Date = BASE.createdAt,
+) {
+  const row = { ...BASE, id, createdAt };
   return {
     ...row,
     chainSeq: seq,
@@ -96,7 +101,16 @@ class MemoryStore implements AuditChainStore {
 
 function headOf(rows: SealedAuditRow[]): AuditChainHead {
   const last = rows[rows.length - 1];
-  return { lastSeq: last.chainSeq, lastHash: last.eventHash };
+  return { lastSeq: last.chainSeq, lastHash: last.eventHash, floorSeq: 1n };
+}
+
+/** A head whose scope has had its oldest rows purged (D-90). */
+function headWithFloor(
+  lastSeq: bigint,
+  lastHash: string,
+  floorSeq: bigint,
+): AuditChainHead {
+  return { lastSeq, lastHash, floorSeq };
 }
 
 describe('verifyScope', () => {
@@ -142,7 +156,13 @@ describe('verifyScope', () => {
     const one = sealed(1n, null, 'row-1');
     const store = new MemoryStore(
       { 'tenant:tenant-a': [one] },
-      { 'tenant:tenant-a': { lastSeq: 2n, lastHash: 'a'.repeat(64) } },
+      {
+        'tenant:tenant-a': {
+          lastSeq: 2n,
+          lastHash: 'a'.repeat(64),
+          floorSeq: 1n,
+        },
+      },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -257,6 +277,7 @@ describe('verifyScope', () => {
     const report = await verifyScope(store, 'tenant:tenant-a', 500, {
       lastSeq: 3n,
       lastHash: 'a'.repeat(64),
+      floorSeq: 1n,
     });
 
     expect(report).toMatchObject({
@@ -279,6 +300,7 @@ describe('verifyScope', () => {
     const report = await verifyScope(store, 'tenant:tenant-a', 500, {
       lastSeq: 2n,
       lastHash: 'a'.repeat(64),
+      floorSeq: 1n,
     });
 
     expect(report).toMatchObject({
@@ -299,6 +321,7 @@ describe('verifyScope', () => {
     const report = await verifyScope(store, 'tenant:tenant-a', 500, {
       lastSeq: 1n,
       lastHash: one.eventHash,
+      floorSeq: 1n,
     });
 
     expect(report).toMatchObject({
@@ -306,6 +329,119 @@ describe('verifyScope', () => {
       problem: null,
       head: { lastSeq: 2n, lastHash: two.eventHash },
     });
+  });
+
+  // Retention drops whole partitions, so the oldest rows of a scope leave the
+  // database and the retained history starts above sequence 1. The head row
+  // records how far the history was purged, and the walk starts there instead
+  // of reporting a break on every run (D-90).
+  it('starts at the scope retention floor and accepts the first retained row', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const six = sealed(6n, five.eventHash, 'row-6');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five, six] },
+      {
+        'tenant:tenant-a': headWithFloor(6n, six.eventHash, 5n),
+      },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({
+      ok: true,
+      problem: null,
+      sealed: 2,
+      floor: 5n,
+      head: { lastSeq: 6n },
+    });
+    // The purged row 4 is the declared boundary, so the walk starts after it.
+    expect(store.reads[0]).toEqual({
+      scopeKey: 'tenant:tenant-a',
+      afterSeq: 4n,
+      take: 500,
+    });
+  });
+
+  // A row that is gone without a recorded purge is a break, not a floor: the
+  // floor is the only statement that an old row left the database by policy.
+  it('fails when the first retained row sits above the recorded floor', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headOf([five]) },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({
+      ok: false,
+      problem: 'floor',
+      firstMismatchSeq: 5n,
+      floor: 1n,
+    });
+  });
+
+  // A purge can remove every row of a small scope. The head stays where it was
+  // and the floor moves past it, so there is no row left to compare.
+  it('accepts a scope whose whole retained window was purged', async () => {
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [] },
+      { 'tenant:tenant-a': headWithFloor(3n, 'a'.repeat(64), 4n) },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({
+      ok: true,
+      problem: null,
+      sealed: 0,
+      floor: 4n,
+      head: { lastSeq: 3n, floorSeq: 4n },
+    });
+    expect(store.reads[0]).toEqual({
+      scopeKey: 'tenant:tenant-a',
+      afterSeq: 3n,
+      take: 500,
+    });
+  });
+
+  // The seal began at the oldest retained row, not at sequence 1, or every row
+  // written after a purge would count as legacy and the gap would never fail.
+  it('counts unsealed rows from the first retained row after a purge', async () => {
+    const five = sealed(
+      5n,
+      'c'.repeat(64),
+      'row-5',
+      new Date('2026-11-20T10:00:00.000Z'),
+    );
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+    );
+
+    await verifyScope(store, 'tenant:tenant-a');
+
+    expect(store.unsealedReads).toEqual([
+      { scopeKey: 'tenant:tenant-a', sealStartedAt: five.createdAt },
+    ]);
+  });
+
+  // The floor is part of the external record: a database that presents a lower
+  // floor is claiming rows back that retention already removed.
+  it('fails a scope whose floor sits below the anchor floor', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a', 500, {
+      lastSeq: 5n,
+      lastHash: five.eventHash,
+      floorSeq: 6n,
+    });
+
+    expect(report).toMatchObject({ ok: false, problem: 'anchor' });
   });
 });
 
@@ -366,7 +502,7 @@ describe('verifyAllScopes', () => {
     );
 
     const reports = await verifyAllScopes(store, 500, {
-      'tenant:a': { lastSeq: 4n, lastHash: 'a'.repeat(64) },
+      'tenant:a': { lastSeq: 4n, lastHash: 'a'.repeat(64), floorSeq: 1n },
     });
 
     expect(reports.map((report) => report.ok)).toEqual([false, true]);

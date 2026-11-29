@@ -8,6 +8,13 @@
  * predate migration 0025, compares each head with an external anchor, and exits
  * non-zero when any chain fails so a run cannot read as a pass.
  *
+ * The anchor also carries each scope's retention floor (D-90). Retention drops a
+ * whole month partition, so a legitimate purge leaves the oldest rows out of the
+ * database and the retained history starts above sequence 1. The floor records
+ * that boundary, the walk starts there, and the anchor keeps the strongest floor
+ * it ever verified, so a chain that starts higher without a recorded purge still
+ * fails.
+ *
  * The anchor is a JSON file outside the database (`AUDIT_ANCHOR_FILE`, default
  * `.audit/audit-chain-anchor.json`). The hash chain and its head row live in the
  * same database, so a dropped partition next to a rewound head verifies clean;
@@ -109,7 +116,7 @@ async function main() {
           ? `  afterSeal=${report.unsealedAfterSeal}`
           : '';
       console.log(
-        `  ${state}  ${report.scopeKey}  sealed=${report.sealed}  head=${head}  unsealed=${report.unsealed}${gap}${detail}`,
+        `  ${state}  ${report.scopeKey}  floor=${report.floor}  sealed=${report.sealed}  head=${head}  unsealed=${report.unsealed}${gap}${detail}`,
       );
     }
 
@@ -127,6 +134,12 @@ async function main() {
       if (moved.length > 0) {
         console.error(
           `audit-verify: FAIL - ${moved.length} scope(s) sit below their external anchor at ${anchorPath}`,
+        );
+      }
+      const unrecorded = failed.filter((report) => report.problem === 'floor');
+      if (unrecorded.length > 0) {
+        console.error(
+          `audit-verify: FAIL - ${unrecorded.length} scope(s) start above their recorded retention floor; only an approved partition drop may remove old rows`,
         );
       }
       console.error('audit-verify: the anchor was not advanced');

@@ -2,8 +2,8 @@
  * Prisma reader for audit chain verification (T6.10; D-60).
  *
  * One adapter serves the API service and the runnable verification job, so a
- * scheduled check and a manual run page the chain, read the head and count the
- * unsealed rows the same way. The module imports types only, so the job loads
+ * scheduled check and a manual run page the chain, read the head with its
+ * retention floor, and count the unsealed rows the same way. The module imports types only, so the job loads
  * it with Node's type stripping and no Nest dependency.
  */
 
@@ -55,7 +55,11 @@ export function auditChainStore(prisma: ChainClient): AuditChainStore {
     async chainHead(scopeKey: string): Promise<AuditChainHead | null> {
       const head = await prisma.auditChain.findUnique({ where: { scopeKey } });
       return head
-        ? { lastSeq: head.lastSeq, lastHash: head.lastHash ?? null }
+        ? {
+            lastSeq: head.lastSeq,
+            lastHash: head.lastHash ?? null,
+            floorSeq: head.floorSeq,
+          }
         : null;
     },
 

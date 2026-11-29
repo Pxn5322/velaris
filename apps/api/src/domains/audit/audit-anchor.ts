@@ -12,6 +12,11 @@
  * different hash at the anchored sequence has been rewritten, and the run
  * reports `problem=anchor` instead of passing. An anchored sequence is a floor,
  * never a ceiling: a chain that grew is normal.
+ *
+ * The anchor also carries each scope's retention floor (D-90), because a purge
+ * legitimately removes the oldest rows and the verified history then starts
+ * above sequence 1. The floor only moves forward and only after a clean run, so
+ * a database that reports a lower floor is claiming rows back and fails.
  */
 
 import type { AuditAnchorEntry, AuditChainReport } from './audit-chain.js';
@@ -25,7 +30,7 @@ export interface AuditAnchor {
   version: 1;
   /** When the file was last rewritten; informational only. */
   updatedAt: string;
-  /** The newest verified head of each scope, by scope key. */
+  /** The newest verified head and retention floor of each scope, by scope key. */
   scopes: Record<string, AuditAnchorEntry>;
 }
 
@@ -81,9 +86,25 @@ export function parseAuditAnchor(text: string): AuditAnchor {
         `audit anchor hash for ${scopeKey} is not 64 hex characters`,
       );
     }
+    // An anchor written before the retention floor existed starts at 1, which
+    // is what a chain that was never purged expects.
+    if (
+      typeof entry.floorSeq !== 'undefined' &&
+      (typeof entry.floorSeq !== 'string' || !SEQ_PATTERN.test(entry.floorSeq))
+    ) {
+      throw new Error(
+        `audit anchor floor for ${scopeKey} is not a decimal string`,
+      );
+    }
+    const floorSeq =
+      typeof entry.floorSeq === 'string' ? BigInt(entry.floorSeq) : 1n;
+    if (floorSeq < 1n) {
+      throw new Error(`audit anchor floor for ${scopeKey} is below sequence 1`);
+    }
     scopes[scopeKey] = {
       lastSeq: BigInt(entry.lastSeq),
       lastHash: entry.lastHash,
+      floorSeq,
     };
   }
 
@@ -96,12 +117,16 @@ export function parseAuditAnchor(text: string): AuditAnchor {
 
 /** Writes the anchor as JSON. Sequences are decimal strings: JSON has no bigint. */
 export function serializeAuditAnchor(anchor: AuditAnchor): string {
-  const scopes: Record<string, { lastSeq: string; lastHash: string }> = {};
+  const scopes: Record<
+    string,
+    { lastSeq: string; lastHash: string; floorSeq: string }
+  > = {};
   for (const scopeKey of Object.keys(anchor.scopes).sort()) {
     const entry = anchor.scopes[scopeKey];
     scopes[scopeKey] = {
       lastSeq: entry.lastSeq.toString(),
       lastHash: entry.lastHash,
+      floorSeq: entry.floorSeq.toString(),
     };
   }
   return `${JSON.stringify(
@@ -115,6 +140,9 @@ export function serializeAuditAnchor(anchor: AuditAnchor): string {
  * The anchor after a run. Only a verified scope with a head advances, and only
  * forward: a failed scope keeps its previous anchor, so the next run still
  * compares against the strongest head ever seen.
+ *
+ * The retention floor advances the same way. A purge can move the floor past a
+ * head that stayed where it was, so the two move independently (D-90).
  */
 export function advanceAnchor(
   previous: AuditAnchor | null,
@@ -129,10 +157,21 @@ export function advanceAnchor(
     const head = report.head;
     if (head.lastHash === null) continue;
     const existing = scopes[report.scopeKey];
-    if (existing && head.lastSeq <= existing.lastSeq) continue;
+    const floorSeq =
+      existing && existing.floorSeq > head.floorSeq
+        ? existing.floorSeq
+        : head.floorSeq;
+    if (existing && head.lastSeq <= existing.lastSeq) {
+      // The head did not grow: keep the anchored head and hash, and take a
+      // floor that moved forward.
+      if (floorSeq === existing.floorSeq) continue;
+      scopes[report.scopeKey] = { ...existing, floorSeq };
+      continue;
+    }
     scopes[report.scopeKey] = {
       lastSeq: head.lastSeq,
       lastHash: head.lastHash,
+      floorSeq,
     };
   }
   return { version: 1, updatedAt: now.toISOString(), scopes };

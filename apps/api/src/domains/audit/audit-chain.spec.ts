@@ -189,13 +189,35 @@ describe('ChainVerifier', () => {
     expect(check.problem).toBe('prev_hash');
   });
 
-  it('expects the first sealed row to carry sequence one and no predecessor', () => {
+  // A first row above the floor means rows left the database without a purge
+  // that recorded it, so the run names the floor and not a moved row (D-90).
+  it('reports a first sealed row that sits above the recorded floor', () => {
     const verifier = new ChainVerifier('tenant:tenant-a');
     verifier.push(sealed(5n, null));
 
     const check = verifier.result();
     expect(check.ok).toBe(false);
-    expect(check.problem).toBe('sequence');
+    expect(check.firstMismatchSeq).toBe(5n);
+    expect(check.problem).toBe('floor');
+  });
+
+  it('expects the first sealed row to carry no predecessor', () => {
+    const verifier = new ChainVerifier('tenant:tenant-a');
+    verifier.push(sealed(1n, 'a'.repeat(64)));
+
+    expect(verifier.result()).toMatchObject({
+      ok: false,
+      problem: 'prev_hash',
+    });
+  });
+
+  // The floor is the declared boundary of the retained window, so the first
+  // retained row inherits a predecessor the database no longer holds.
+  it('accepts the first retained row at the retention floor', () => {
+    const verifier = new ChainVerifier('tenant:tenant-a', 5n);
+    verifier.push(sealed(5n, 'a'.repeat(64)));
+
+    expect(verifier.result()).toMatchObject({ ok: true, sealed: 1 });
   });
 
   it('reports an empty chain as an empty result, not a failure', () => {

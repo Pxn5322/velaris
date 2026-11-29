@@ -104,11 +104,13 @@ describe('auditChainStore', () => {
       scopeKey: 'platform',
       lastSeq: 7n,
       lastHash: 'c'.repeat(64),
+      floorSeq: 3n,
     });
 
     await expect(store.chainHead('platform')).resolves.toEqual({
       lastSeq: 7n,
       lastHash: 'c'.repeat(64),
+      floorSeq: 3n,
     });
     findHead.mockResolvedValueOnce(null);
     await expect(store.chainHead('tenant:none')).resolves.toBeNull();
