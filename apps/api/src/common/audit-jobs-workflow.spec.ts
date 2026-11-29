@@ -62,4 +62,32 @@ describe('scheduled audit jobs workflow', () => {
     expect(yaml).not.toContain('continue-on-error');
     expect(yaml).not.toContain('|| true');
   });
+
+  // The anchor lives outside the database, so dropping the newest partition and
+  // rewinding the head cannot rewind the witness too (D-89).
+  it('restores the external anchor before verifying and keeps it afterwards', () => {
+    const yaml = workflow();
+    const restore = yaml.indexOf('Restore the previous chain anchor');
+    const verify = yaml.indexOf('npm run audit:verify');
+    const keep = yaml.indexOf('Keep the chain anchor');
+
+    expect(restore).toBeGreaterThanOrEqual(0);
+    expect(verify).toBeGreaterThan(restore);
+    expect(keep).toBeGreaterThan(verify);
+    expect(yaml).toContain('name: audit-chain-anchor');
+    expect(yaml).toContain('gh run download');
+    expect(yaml).toContain('actions/upload-artifact');
+  });
+
+  it('keeps the anchor out of the repository and off a failed run', () => {
+    const yaml = workflow();
+    const keep = yaml.indexOf('Keep the chain anchor');
+    const block = yaml.slice(keep);
+
+    expect(block).toContain('if: success()');
+    expect(block).toContain('path: .audit/audit-chain-anchor.json');
+    expect(block).toContain('overwrite: true');
+    // The workflow may read its artifacts, and nothing else.
+    expect(yaml).toMatch(/permissions:[\s\S]*?actions: read/);
+  });
 });

@@ -13,6 +13,10 @@ name: Audit jobs
 # Both commands exit non-zero on any fault and neither writes an audit row, so
 # a red run means an operator must look. This is not a push or pull-request
 # check: the database is not part of the build gate.
+#
+# The chain anchor (D-89) is downloaded from the newest `audit-chain-anchor`
+# artifact before verification and uploaded after a clean run, so each scope's
+# strongest verified head lives outside the database and outside the repository.
 
 on:
   schedule:
@@ -23,6 +27,8 @@ on:
 
 permissions:
   contents: read
+  # The chain anchor is an artifact of an earlier run (D-89).
+  actions: read
 
 # One run at a time: a slow verification must not overlap the next night.
 concurrency:
@@ -67,6 +73,39 @@ jobs:
       - name: Keep the monthly partition horizon ahead
         run: npm run audit:partitions
 
-      # One page walk per scope plus a head comparison; exits 1 on any break.
+      # The anchor lives outside the database, so dropping the newest
+      # partition and rewinding the head cannot rewind the witness too. The
+      # newest artifact is the previous run's anchor; a first run has none.
+      - name: Restore the previous chain anchor
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .audit
+          run_id=$(curl -fsS \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=audit-chain-anchor&per_page=1" \
+            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const a=JSON.parse(s).artifacts||[];process.stdout.write(String(a[0]&&a[0].workflow_run?a[0].workflow_run.id:''))})")
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n audit-chain-anchor -D .audit
+            echo "restored the chain anchor from run $run_id"
+          else
+            echo "no previous chain anchor: this run records the first one"
+          fi
+
+      # One page walk per scope, a head comparison and an anchor comparison;
+      # exits 1 on any break and advances the anchor only after a clean run.
       - name: Verify every audit chain
         run: npm run audit:verify
+
+      # Only a clean run may record a head, so a failed run keeps the previous
+      # anchor and the next night still compares against the strongest head.
+      - name: Keep the chain anchor
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-chain-anchor
+          path: .audit/audit-chain-anchor.json
+          overwrite: true
+          retention-days: 90
