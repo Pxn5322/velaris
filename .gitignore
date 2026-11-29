@@ -16,6 +16,9 @@ dist/
 # Codegraph (local tool cache)
 .codegraph/
 
+# Local external audit chain anchor (D-89); CI keeps it as an artifact
+.audit/
+
 # Environment
 .env
 .env.*

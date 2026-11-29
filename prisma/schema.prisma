@@ -227,6 +227,10 @@ model AuditEvent {
 /// One chain head per audit scope (T6.10, D-60). A write reserves the next
 /// sequence here and holds the row lock until it stores the new hash, so two
 /// writers cannot take the same chain position.
+/// Migration 0027 (D-89) adds triggers that allow only the two writes of that
+/// path, keep `scope_key` immutable, and refuse DELETE and TRUNCATE, so one
+/// statement cannot rewind the head. The external anchor lives outside the
+/// database (`npm run audit:verify`); Prisma cannot model either.
 model AuditChain {
   scopeKey  String   @id @map("scope_key") @db.VarChar(80)
   lastSeq   BigInt   @map("last_seq")

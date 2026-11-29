@@ -55,7 +55,7 @@ export interface SealedAuditRow extends AuditChainRow {
 }
 
 export type ChainProblem =
-  'sequence' | 'prev_hash' | 'hash' | 'head' | 'unsealed';
+  'sequence' | 'prev_hash' | 'hash' | 'head' | 'unsealed' | 'anchor';
 
 export interface ChainCheck {
   scopeKey: string;
@@ -199,6 +199,35 @@ export interface AuditChainHead {
 }
 
 /**
+ * One entry of the external anchor: a verified head, with the hash required.
+ * It lives here so the walk and the anchor module share one shape.
+ */
+export interface AuditAnchorEntry {
+  lastSeq: bigint;
+  lastHash: string;
+}
+
+/**
+ * Compares one scope's head with its external anchor. A missing anchor accepts
+ * any chain; an anchor ahead of the head, or a different hash at the anchored
+ * sequence, is a rewrite. This lives here rather than in `audit-anchor.ts`
+ * because the runnable job loads this module with Node's type stripping, which
+ * does not resolve a `.js` specifier to the `.ts` file beside it.
+ */
+export function anchorProblem(
+  anchor: AuditAnchorEntry | null | undefined,
+  head: AuditChainHead | null,
+): ChainProblem | null {
+  if (!anchor) return null;
+  if (head === null) return anchor.lastSeq === 0n ? null : 'anchor';
+  if (anchor.lastSeq > head.lastSeq) return 'anchor';
+  if (anchor.lastSeq === head.lastSeq && anchor.lastHash !== head.lastHash) {
+    return 'anchor';
+  }
+  return null;
+}
+
+/**
  * The read side a verification run needs. `auditChainStore` implements it for
  * the database, and a test can supply it in memory, so the walk is one
  * implementation for the API service and the scheduled or manual job.
@@ -229,10 +258,12 @@ export interface UnsealedRows {
   afterSeal: number;
 }
 
-/** One scope's verification result, with both unsealed counts. */
+/** One scope's verification result, with both unsealed counts and its head. */
 export interface AuditChainReport extends ChainCheck {
   unsealed: number;
   unsealedAfterSeal: number;
+  /** The head row this walk was compared with, for the external anchor. */
+  head: AuditChainHead | null;
 }
 
 /** Rows read per page while a scope is walked. */
@@ -241,11 +272,13 @@ export const DEFAULT_CHAIN_BATCH = 500;
 /**
  * Walks one scope in pages, then compares the last accepted row with the chain
  * head. Rows written before the seal are counted, never claimed as verified.
+ * When `anchor` is given, the head must not sit behind it or fork at it (D-89).
  */
 export async function verifyScope(
   store: AuditChainStore,
   scopeKey: string,
   batchSize: number = DEFAULT_CHAIN_BATCH,
+  anchor: AuditAnchorEntry | null = null,
 ): Promise<AuditChainReport> {
   const verifier = new ChainVerifier(scopeKey);
   let cursor: bigint | null = null;
@@ -267,6 +300,7 @@ export async function verifyScope(
     ...check,
     unsealed: unsealed.legacy,
     unsealedAfterSeal: unsealed.afterSeal,
+    head,
   };
   if (!check.ok) return report;
 
@@ -291,6 +325,18 @@ export async function verifyScope(
   if (unsealed.afterSeal > 0) {
     return { ...report, ok: false, problem: 'unsealed' };
   }
+
+  // The head and the rows can agree and still describe a shorter history than
+  // the one that was verified before. The external anchor is the only record
+  // of that, so a chain below it, or a different hash at its sequence, fails.
+  if (anchorProblem(anchor, head) !== null) {
+    return {
+      ...report,
+      ok: false,
+      problem: 'anchor',
+      firstMismatchSeq: anchor?.lastSeq ?? null,
+    };
+  }
   return report;
 }
 
@@ -301,11 +347,13 @@ export async function verifyScope(
 export async function verifyAllScopes(
   store: AuditChainStore,
   batchSize: number = DEFAULT_CHAIN_BATCH,
+  anchors: Record<string, AuditAnchorEntry> = {},
 ): Promise<AuditChainReport[]> {
   const scopes = await store.scopes();
   const reports: AuditChainReport[] = [];
   for (const scopeKey of scopes) {
-    reports.push(await verifyScope(store, scopeKey, batchSize));
+    const anchor = Object.hasOwn(anchors, scopeKey) ? anchors[scopeKey] : null;
+    reports.push(await verifyScope(store, scopeKey, batchSize, anchor));
   }
   return reports;
 }

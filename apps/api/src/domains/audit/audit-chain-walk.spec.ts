@@ -242,6 +242,71 @@ describe('verifyScope', () => {
       firstMismatchSeq: 2n,
     });
   });
+
+  // A shorter history whose rows and head agree still passes the walk. The
+  // external anchor is the record of the head that was verified before, so a
+  // chain below it is a rewind and not an older but valid chain (D-89).
+  it('fails a chain that sits below its external anchor', async () => {
+    const one = sealed(1n, null, 'row-1');
+    const two = sealed(2n, one.eventHash, 'row-2');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [one, two] },
+      { 'tenant:tenant-a': headOf([one, two]) },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a', 500, {
+      lastSeq: 3n,
+      lastHash: 'a'.repeat(64),
+    });
+
+    expect(report).toMatchObject({
+      ok: false,
+      problem: 'anchor',
+      sealed: 2,
+      firstMismatchSeq: 3n,
+      head: { lastSeq: 2n },
+    });
+  });
+
+  it('fails a rebuilt chain that forks at the anchored sequence', async () => {
+    const one = sealed(1n, null, 'row-1');
+    const two = sealed(2n, one.eventHash, 'row-2');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [one, two] },
+      { 'tenant:tenant-a': headOf([one, two]) },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a', 500, {
+      lastSeq: 2n,
+      lastHash: 'a'.repeat(64),
+    });
+
+    expect(report).toMatchObject({
+      ok: false,
+      problem: 'anchor',
+      firstMismatchSeq: 2n,
+    });
+  });
+
+  it('accepts a chain that grew past its anchor and keeps the verified head', async () => {
+    const one = sealed(1n, null, 'row-1');
+    const two = sealed(2n, one.eventHash, 'row-2');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [one, two] },
+      { 'tenant:tenant-a': headOf([one, two]) },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a', 500, {
+      lastSeq: 1n,
+      lastHash: one.eventHash,
+    });
+
+    expect(report).toMatchObject({
+      ok: true,
+      problem: null,
+      head: { lastSeq: 2n, lastHash: two.eventHash },
+    });
+  });
 });
 
 describe('verifyAllScopes', () => {
@@ -291,5 +356,20 @@ describe('verifyAllScopes', () => {
 
   it('reports no scope as a passing, empty run', async () => {
     expect(await verifyAllScopes(new MemoryStore({}, {}))).toEqual([]);
+  });
+
+  it('applies each scope its own anchor', async () => {
+    const one = sealed(1n, null, 'row-1');
+    const store = new MemoryStore(
+      { 'tenant:a': [one], 'tenant:b': [one] },
+      { 'tenant:a': headOf([one]), 'tenant:b': headOf([one]) },
+    );
+
+    const reports = await verifyAllScopes(store, 500, {
+      'tenant:a': { lastSeq: 4n, lastHash: 'a'.repeat(64) },
+    });
+
+    expect(reports.map((report) => report.ok)).toEqual([false, true]);
+    expect(reports[0].problem).toBe('anchor');
   });
 });
