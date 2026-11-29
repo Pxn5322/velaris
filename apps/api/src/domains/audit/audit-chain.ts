@@ -11,6 +11,13 @@
  * the first row that fails on sequence, predecessor or hash. Rows written
  * before migration 0025 carry no seal; the service counts them separately and
  * never presents them as verified.
+ *
+ * Retention drops whole month partitions (D-90), so the oldest rows of a scope
+ * can leave the database and the retained history starts above sequence 1. The
+ * head row records a floor: every sequence below it left through an approved
+ * purge. The walk starts at the floor, the first retained row's predecessor is
+ * the boundary of the retained window, and a first row above the floor without
+ * a recorded purge is still a break.
  */
 
 import { createHash } from 'node:crypto';
@@ -55,7 +62,7 @@ export interface SealedAuditRow extends AuditChainRow {
 }
 
 export type ChainProblem =
-  'sequence' | 'prev_hash' | 'hash' | 'head' | 'unsealed' | 'anchor';
+  'sequence' | 'prev_hash' | 'hash' | 'head' | 'unsealed' | 'anchor' | 'floor';
 
 export interface ChainCheck {
   scopeKey: string;
@@ -129,27 +136,45 @@ export function auditEventHash(
 /**
  * Checks one scope in chain order. Push sealed rows in ascending sequence;
  * `result()` reports the first mismatch and stops changing afterwards.
+ *
+ * `floorSeq` is the retention floor of the scope: the first sequence the
+ * database still holds. It is 1 until a purge drops old partitions.
  */
 export class ChainVerifier {
   private readonly scopeKey: string;
-  private expectedSeq = 1n;
+  private readonly floorSeq: bigint;
+  private expectedSeq: bigint;
   private lastSealed: SealedAuditRow | null = null;
   private sealedCount = 0;
   private failure: { seq: bigint; problem: ChainProblem } | null = null;
   private firstSealed: Date | null = null;
 
-  constructor(scopeKey: string) {
+  constructor(scopeKey: string, floorSeq: bigint = 1n) {
     this.scopeKey = scopeKey;
+    this.floorSeq = floorSeq;
+    this.expectedSeq = floorSeq;
   }
 
   push(row: SealedAuditRow): void {
     this.sealedCount += 1;
     if (this.failure) return;
+    const first = this.lastSealed === null;
     if (row.chainSeq !== this.expectedSeq) {
-      this.failure = { seq: row.chainSeq, problem: 'sequence' };
+      // A gap at the start of the retained history is not a moved row: only a
+      // recorded purge can explain rows below the first one (D-90).
+      this.failure = {
+        seq: row.chainSeq,
+        problem: first ? 'floor' : 'sequence',
+      };
       return;
     }
-    if (row.prevHash !== (this.lastSealed?.eventHash ?? null)) {
+    // The floor is the declaration that every row below it is gone, so the
+    // first retained row's predecessor is outside the window and has nothing to
+    // compare with. Every later predecessor is still checked.
+    if (
+      !(first && this.floorSeq > 1n) &&
+      row.prevHash !== (this.lastSealed?.eventHash ?? null)
+    ) {
       this.failure = { seq: row.chainSeq, problem: 'prev_hash' };
       return;
     }
@@ -157,7 +182,9 @@ export class ChainVerifier {
       this.failure = { seq: row.chainSeq, problem: 'hash' };
       return;
     }
-    if (this.firstSealed === null && row.chainSeq === 1n) {
+    // The seal began at the oldest retained row, so after a purge the rows that
+    // follow it are still judged against it, not counted as legacy.
+    if (this.firstSealed === null) {
       this.firstSealed = row.createdAt;
     }
     this.expectedSeq = row.chainSeq + 1n;
@@ -196,15 +223,19 @@ export class ChainVerifier {
 export interface AuditChainHead {
   lastSeq: bigint;
   lastHash: string | null;
+  /** Lowest retained sequence; 1 until retention drops old partitions (D-90). */
+  floorSeq: bigint;
 }
 
 /**
- * One entry of the external anchor: a verified head, with the hash required.
- * It lives here so the walk and the anchor module share one shape.
+ * One entry of the external anchor: a verified head, with the hash required,
+ * and the retention floor it was verified from. It lives here so the walk and
+ * the anchor module share one shape.
  */
 export interface AuditAnchorEntry {
   lastSeq: bigint;
   lastHash: string;
+  floorSeq: bigint;
 }
 
 /**
@@ -219,7 +250,13 @@ export function anchorProblem(
   head: AuditChainHead | null,
 ): ChainProblem | null {
   if (!anchor) return null;
-  if (head === null) return anchor.lastSeq === 0n ? null : 'anchor';
+  if (head === null) {
+    return anchor.lastSeq === 0n && anchor.floorSeq <= 1n ? null : 'anchor';
+  }
+  // A floor below the anchored one claims rows back that retention already
+  // removed, and no later run can explain that (D-90). A floor above it is a
+  // purge that this run saw and the anchor records after it passes.
+  if (anchor.floorSeq > head.floorSeq) return 'anchor';
   if (anchor.lastSeq > head.lastSeq) return 'anchor';
   if (anchor.lastSeq === head.lastSeq && anchor.lastHash !== head.lastHash) {
     return 'anchor';
@@ -262,6 +299,8 @@ export interface UnsealedRows {
 export interface AuditChainReport extends ChainCheck {
   unsealed: number;
   unsealedAfterSeal: number;
+  /** The retention floor this walk started from (D-90). */
+  floor: bigint;
   /** The head row this walk was compared with, for the external anchor. */
   head: AuditChainHead | null;
 }
@@ -280,8 +319,12 @@ export async function verifyScope(
   batchSize: number = DEFAULT_CHAIN_BATCH,
   anchor: AuditAnchorEntry | null = null,
 ): Promise<AuditChainReport> {
-  const verifier = new ChainVerifier(scopeKey);
-  let cursor: bigint | null = null;
+  // The head carries the retention floor, so it is read before the walk: after
+  // a purge the retained history starts above sequence 1 (D-90).
+  const head = await store.chainHead(scopeKey);
+  const floor = head?.floorSeq ?? 1n;
+  const verifier = new ChainVerifier(scopeKey, floor);
+  let cursor: bigint | null = floor > 1n ? floor - 1n : null;
 
   for (;;) {
     const rows = await store.sealedRows(scopeKey, cursor, batchSize);
@@ -290,23 +333,25 @@ export async function verifyScope(
     cursor = rows[rows.length - 1].chainSeq;
   }
 
-  const [head, unsealed] = await Promise.all([
-    store.chainHead(scopeKey),
-    store.unsealedCount(scopeKey, verifier.sealStartedAt),
-  ]);
+  const unsealed = await store.unsealedCount(scopeKey, verifier.sealStartedAt);
 
   const check = verifier.result();
   const report: AuditChainReport = {
     ...check,
     unsealed: unsealed.legacy,
     unsealedAfterSeal: unsealed.afterSeal,
+    floor,
     head,
   };
   if (!check.ok) return report;
 
   const headSeq = verifier.lastConsistentSeq;
-  const headMatches =
-    head === null
+  // A purge can remove every row of a scope: the head keeps its sequence and
+  // the floor steps past it, so no retained row is left to compare.
+  const emptyWindow = headSeq === null && head !== null && head.lastSeq < floor;
+  const headMatches = emptyWindow
+    ? true
+    : head === null
       ? headSeq === null
       : head.lastSeq === headSeq &&
         head.lastHash === verifier.lastConsistentHash;
