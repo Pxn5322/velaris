@@ -13,7 +13,7 @@ import { auditChainStore } from './audit-chain-store.js';
 
 type Client = Pick<
   PrismaClient,
-  'auditEvent' | 'auditChain' | 'auditPurgeLedger'
+  'auditEvent' | 'auditChain' | 'auditPurgeLedger' | '$queryRawUnsafe'
 >;
 
 function buildStore() {
@@ -24,10 +24,12 @@ function buildStore() {
   const findHeads = vi.fn().mockResolvedValue([]);
   const findFirst = vi.fn().mockResolvedValue(null);
   const findLedger = vi.fn().mockResolvedValue(null);
+  const queryRawUnsafe = vi.fn().mockResolvedValue([]);
   const prisma = {
     auditEvent: { findMany: findSealed, count, findFirst },
     auditChain: { findMany: findHeads, findUnique: findHead },
     auditPurgeLedger: { findFirst: findLedger },
+    $queryRawUnsafe: queryRawUnsafe,
   } as unknown as Client;
   const store = auditChainStore(prisma);
   return {
@@ -39,6 +41,7 @@ function buildStore() {
     findHeads,
     findFirst,
     findLedger,
+    queryRawUnsafe,
     prisma,
   };
 }
@@ -158,20 +161,40 @@ describe('auditChainStore', () => {
   // record up again for every floor it walks (D-90).
   it('reads the purge ledger record of an exact floor', async () => {
     const { store, findLedger } = buildStore();
-    findLedger.mockResolvedValue({ id: 7n });
+    findLedger.mockResolvedValue({
+      droppedPartitions: ['audit_events_2019_01'],
+    });
 
-    await expect(store.hasPurgeRecord('tenant:tenant-a', 5n)).resolves.toBe(
-      true,
-    );
+    await expect(store.purgeRecord('tenant:tenant-a', 5n)).resolves.toEqual({
+      droppedPartitions: ['audit_events_2019_01'],
+    });
     expect(findLedger).toHaveBeenCalledWith({
       where: { scopeKey: 'tenant:tenant-a', floorSeq: 5n },
-      select: { id: true },
+      select: { droppedPartitions: true },
     });
 
     findLedger.mockResolvedValueOnce(null);
-    await expect(store.hasPurgeRecord('tenant:tenant-a', 5n)).resolves.toBe(
-      false,
-    );
+    await expect(store.purgeRecord('tenant:tenant-a', 5n)).resolves.toBeNull();
+  });
+
+  // The record must match the catalog: a partition it calls dropped cannot
+  // still be a partition of `audit_events` (D-90).
+  it('lists the recorded partitions that still exist', async () => {
+    const { store, queryRawUnsafe } = buildStore();
+    queryRawUnsafe.mockResolvedValue([{ relname: 'audit_events_2020_01' }]);
+
+    await expect(
+      store.existingPartitions([
+        'audit_events_2019_01',
+        'audit_events_2020_01',
+      ]),
+    ).resolves.toEqual(['audit_events_2020_01']);
+
+    const [sql, names] = queryRawUnsafe.mock.calls[0];
+    expect(sql).toContain('FROM pg_inherits');
+    expect(sql).toContain("p.relname = 'audit_events'");
+    expect(sql).toContain('c.relname = ANY($1::text[])');
+    expect(names).toEqual(['audit_events_2019_01', 'audit_events_2020_01']);
   });
 
   it('counts the rows written before the seal', async () => {

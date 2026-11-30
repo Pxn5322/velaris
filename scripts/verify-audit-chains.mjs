@@ -15,7 +15,9 @@
  * it ever verified, so a chain that starts higher without a recorded purge still
  * fails. A floor above 1 must also have its purge ledger row: the head guard
  * checks that only when a floor moves, so the run reads the record again and
- * fails the scope with `problem=floor_ledger` when it is absent.
+ * fails the scope with `problem=floor_ledger` when it is absent. The record
+ * must match the database too: a partition it calls dropped that the catalog
+ * still holds fails the scope with `problem=floor_partition`.
  *
  * The anchor is a JSON file outside the database (`AUDIT_ANCHOR_FILE`, default
  * `.audit/audit-chain-anchor.json`). The hash chain and its head row live in the
@@ -144,6 +146,14 @@ async function main() {
       if (unbacked.length > 0) {
         console.error(
           `audit-verify: FAIL - ${unbacked.length} scope(s) have a retention floor with no purge ledger record; only audit_purge_expired_partitions may raise a floor`,
+        );
+      }
+      const stale = failed.filter(
+        (report) => report.problem === 'floor_partition',
+      );
+      if (stale.length > 0) {
+        console.error(
+          `audit-verify: FAIL - ${stale.length} scope(s) have a purge ledger row that names a partition the database still holds`,
         );
       }
       const unrecorded = failed.filter((report) => report.problem === 'floor');
