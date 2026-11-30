@@ -62,6 +62,8 @@ class MemoryStore implements AuditChainStore {
     sealStartedAt: Date | null;
   }> = [];
 
+  readonly belowFloorReads: Array<{ scopeKey: string; floorSeq: bigint }> = [];
+
   constructor(
     private readonly rows: Record<string, SealedAuditRow[]>,
     private readonly heads: Record<string, AuditChainHead>,
@@ -69,6 +71,8 @@ class MemoryStore implements AuditChainStore {
       string,
       { legacy: number; afterSeal: number }
     > = {},
+    /** Lowest retained sequence the fake store still holds below the floor. */
+    private readonly retainedBelow: Record<string, bigint> = {},
   ) {}
 
   async scopes(): Promise<string[]> {
@@ -88,6 +92,14 @@ class MemoryStore implements AuditChainStore {
 
   async chainHead(scopeKey: string): Promise<AuditChainHead | null> {
     return this.heads[scopeKey] ?? null;
+  }
+
+  async retainedBelowFloor(
+    scopeKey: string,
+    floorSeq: bigint,
+  ): Promise<bigint | null> {
+    this.belowFloorReads.push({ scopeKey, floorSeq });
+    return this.retainedBelow[scopeKey] ?? null;
   }
 
   async unsealedCount(
@@ -424,6 +436,44 @@ describe('verifyScope', () => {
     expect(store.unsealedReads).toEqual([
       { scopeKey: 'tenant:tenant-a', sealStartedAt: five.createdAt },
     ]);
+  });
+
+  // The floor says every row below it left the database. A row still retained
+  // below it means the purge did not remove what the floor claims, so the
+  // retained window is not the one the walk starts from (D-90).
+  it('fails a scope that still retains a row below its floor', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+      {},
+      { 'tenant:tenant-a': 3n },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({
+      ok: false,
+      problem: 'floor',
+      firstMismatchSeq: 3n,
+      floor: 5n,
+      sealed: 1,
+    });
+    expect(store.belowFloorReads).toEqual([
+      { scopeKey: 'tenant:tenant-a', floorSeq: 5n },
+    ]);
+  });
+
+  it('reads no rows below the floor when nothing was purged', async () => {
+    const one = sealed(1n, null, 'row-1');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [one] },
+      { 'tenant:tenant-a': headOf([one]) },
+    );
+
+    await verifyScope(store, 'tenant:tenant-a');
+
+    expect(store.belowFloorReads).toEqual([]);
   });
 
   // The floor is part of the external record: a database that presents a lower
