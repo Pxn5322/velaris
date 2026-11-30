@@ -64,6 +64,8 @@ class MemoryStore implements AuditChainStore {
 
   readonly belowFloorReads: Array<{ scopeKey: string; floorSeq: bigint }> = [];
 
+  readonly ledgerReads: Array<{ scopeKey: string; floorSeq: bigint }> = [];
+
   constructor(
     private readonly rows: Record<string, SealedAuditRow[]>,
     private readonly heads: Record<string, AuditChainHead>,
@@ -73,6 +75,8 @@ class MemoryStore implements AuditChainStore {
     > = {},
     /** Lowest retained sequence the fake store still holds below the floor. */
     private readonly retainedBelow: Record<string, bigint> = {},
+    /** Floors the fake purge ledger holds a record for, per scope. */
+    private readonly ledger: Record<string, bigint[]> = {},
   ) {}
 
   async scopes(): Promise<string[]> {
@@ -100,6 +104,11 @@ class MemoryStore implements AuditChainStore {
   ): Promise<bigint | null> {
     this.belowFloorReads.push({ scopeKey, floorSeq });
     return this.retainedBelow[scopeKey] ?? null;
+  }
+
+  async hasPurgeRecord(scopeKey: string, floorSeq: bigint): Promise<boolean> {
+    this.ledgerReads.push({ scopeKey, floorSeq });
+    return (this.ledger[scopeKey] ?? []).includes(floorSeq);
   }
 
   async unsealedCount(
@@ -355,6 +364,9 @@ describe('verifyScope', () => {
       {
         'tenant:tenant-a': headWithFloor(6n, six.eventHash, 5n),
       },
+      {},
+      {},
+      { 'tenant:tenant-a': [5n] },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -399,6 +411,9 @@ describe('verifyScope', () => {
     const store = new MemoryStore(
       { 'tenant:tenant-a': [] },
       { 'tenant:tenant-a': headWithFloor(3n, 'a'.repeat(64), 4n) },
+      {},
+      {},
+      { 'tenant:tenant-a': [4n] },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -429,6 +444,9 @@ describe('verifyScope', () => {
     const store = new MemoryStore(
       { 'tenant:tenant-a': [five] },
       { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+      {},
+      {},
+      { 'tenant:tenant-a': [5n] },
     );
 
     await verifyScope(store, 'tenant:tenant-a');
@@ -448,6 +466,7 @@ describe('verifyScope', () => {
       { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
       {},
       { 'tenant:tenant-a': 3n },
+      { 'tenant:tenant-a': [5n] },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -474,6 +493,68 @@ describe('verifyScope', () => {
     await verifyScope(store, 'tenant:tenant-a');
 
     expect(store.belowFloorReads).toEqual([]);
+    expect(store.ledgerReads).toEqual([]);
+  });
+
+  // The guard checks for the ledger row only when the floor moves. A floor set
+  // before 0029, or by a role that bypassed the guard, therefore has no
+  // evidence, and the run must not trust the claim just because it is old.
+  it('fails a floor above 1 that has no purge ledger record', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({
+      ok: false,
+      problem: 'floor_ledger',
+      firstMismatchSeq: 5n,
+      floor: 5n,
+      sealed: 1,
+    });
+    expect(store.ledgerReads).toEqual([
+      { scopeKey: 'tenant:tenant-a', floorSeq: 5n },
+    ]);
+  });
+
+  it('accepts a floor that its purge ledger record backs', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const six = sealed(6n, five.eventHash, 'row-6');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five, six] },
+      { 'tenant:tenant-a': headWithFloor(6n, six.eventHash, 5n) },
+      {},
+      {},
+      { 'tenant:tenant-a': [5n] },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({
+      ok: true,
+      problem: null,
+      sealed: 2,
+      floor: 5n,
+    });
+  });
+
+  // A ledger row for a different floor says nothing about this one.
+  it('fails a floor whose ledger record names another floor', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+      {},
+      {},
+      { 'tenant:tenant-a': [4n] },
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({ ok: false, problem: 'floor_ledger' });
   });
 
   // The floor is part of the external record: a database that presents a lower
@@ -483,6 +564,9 @@ describe('verifyScope', () => {
     const store = new MemoryStore(
       { 'tenant:tenant-a': [five] },
       { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+      {},
+      {},
+      { 'tenant:tenant-a': [5n] },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a', 500, {

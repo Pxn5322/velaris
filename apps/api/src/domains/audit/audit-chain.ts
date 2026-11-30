@@ -19,7 +19,10 @@
  * starts at the floor, the first retained row's predecessor is the boundary of
  * the retained window, a first row above the floor without a recorded purge is
  * still a break, and a row still retained below the floor contradicts the floor
- * and fails the scope.
+ * and fails the scope. A floor above 1 with no matching ledger row fails as
+ * `floor_ledger`: the guard checks the record only when a floor moves, so an
+ * older floor, or one written by a role that bypassed the guard, has no
+ * evidence and the run must not trust it.
  */
 
 import { createHash } from 'node:crypto';
@@ -64,7 +67,15 @@ export interface SealedAuditRow extends AuditChainRow {
 }
 
 export type ChainProblem =
-  'sequence' | 'prev_hash' | 'hash' | 'head' | 'unsealed' | 'anchor' | 'floor';
+  | 'sequence'
+  | 'prev_hash'
+  | 'hash'
+  | 'head'
+  | 'unsealed'
+  | 'anchor'
+  | 'floor'
+  /** A floor above 1 that no purge ledger row backs (D-90). */
+  | 'floor_ledger';
 
 export interface ChainCheck {
   scopeKey: string;
@@ -290,6 +301,8 @@ export interface AuditChainStore {
     scopeKey: string,
     floorSeq: bigint,
   ): Promise<bigint | null>;
+  /** Whether the purge ledger records the purge that moved this exact floor. */
+  hasPurgeRecord(scopeKey: string, floorSeq: bigint): Promise<boolean>;
   /**
    * Unsealed rows, split at the scope's first sealed row. `legacy` rows predate
    * the seal and can never be sealed; `afterSeal` rows are a broken chain.
@@ -355,6 +368,19 @@ export async function verifyScope(
     head,
   };
   if (!check.ok) return report;
+
+  // A floor above 1 is a retention claim, and 0029 makes the purge ledger its
+  // evidence. The guard checks the ledger only when the floor moves, so a floor
+  // written before 0029, or by a role that bypassed the guard, carries no
+  // record. The run must report that instead of trusting an old floor (D-90).
+  if (floor > 1n && !(await store.hasPurgeRecord(scopeKey, floor))) {
+    return {
+      ...report,
+      ok: false,
+      problem: 'floor_ledger',
+      firstMismatchSeq: floor,
+    };
+  }
 
   // The floor is a statement that every row below it left the database. A row
   // still retained below it means the purge did not remove what the floor

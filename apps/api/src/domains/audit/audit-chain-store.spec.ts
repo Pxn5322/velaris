@@ -11,7 +11,10 @@ import type { PrismaClient } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { auditChainStore } from './audit-chain-store.js';
 
-type Client = Pick<PrismaClient, 'auditEvent' | 'auditChain'>;
+type Client = Pick<
+  PrismaClient,
+  'auditEvent' | 'auditChain' | 'auditPurgeLedger'
+>;
 
 function buildStore() {
   const findSealed = vi.fn().mockResolvedValue([]);
@@ -20,9 +23,11 @@ function buildStore() {
   const findHead = vi.fn().mockResolvedValue(null);
   const findHeads = vi.fn().mockResolvedValue([]);
   const findFirst = vi.fn().mockResolvedValue(null);
+  const findLedger = vi.fn().mockResolvedValue(null);
   const prisma = {
     auditEvent: { findMany: findSealed, count, findFirst },
     auditChain: { findMany: findHeads, findUnique: findHead },
+    auditPurgeLedger: { findFirst: findLedger },
   } as unknown as Client;
   const store = auditChainStore(prisma);
   return {
@@ -33,6 +38,7 @@ function buildStore() {
     findHead,
     findHeads,
     findFirst,
+    findLedger,
     prisma,
   };
 }
@@ -146,6 +152,26 @@ describe('auditChainStore', () => {
     await expect(
       store.retainedBelowFloor('tenant:tenant-a', 5n),
     ).resolves.toBeNull();
+  });
+
+  // The guard only sees the ledger when a floor moves, so the job looks the
+  // record up again for every floor it walks (D-90).
+  it('reads the purge ledger record of an exact floor', async () => {
+    const { store, findLedger } = buildStore();
+    findLedger.mockResolvedValue({ id: 7n });
+
+    await expect(store.hasPurgeRecord('tenant:tenant-a', 5n)).resolves.toBe(
+      true,
+    );
+    expect(findLedger).toHaveBeenCalledWith({
+      where: { scopeKey: 'tenant:tenant-a', floorSeq: 5n },
+      select: { id: true },
+    });
+
+    findLedger.mockResolvedValueOnce(null);
+    await expect(store.hasPurgeRecord('tenant:tenant-a', 5n)).resolves.toBe(
+      false,
+    );
   });
 
   it('counts the rows written before the seal', async () => {
