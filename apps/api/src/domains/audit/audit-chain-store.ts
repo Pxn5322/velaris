@@ -63,6 +63,18 @@ export function auditChainStore(prisma: ChainClient): AuditChainStore {
         : null;
     },
 
+    async retainedBelowFloor(
+      scopeKey: string,
+      floorSeq: bigint,
+    ): Promise<bigint | null> {
+      const row = await prisma.auditEvent.findFirst({
+        where: { scopeKey, chainSeq: { not: null, lt: floorSeq } },
+        orderBy: { chainSeq: 'asc' },
+        select: { chainSeq: true },
+      });
+      return row?.chainSeq ?? null;
+    },
+
     async unsealedCount(scopeKey: string, sealStartedAt: Date | null) {
       const where = { scopeKey, chainSeq: null };
       if (sealStartedAt === null) {

@@ -139,7 +139,7 @@ async function main() {
       const unrecorded = failed.filter((report) => report.problem === 'floor');
       if (unrecorded.length > 0) {
         console.error(
-          `audit-verify: FAIL - ${unrecorded.length} scope(s) start above their recorded retention floor; only an approved partition drop may remove old rows`,
+          `audit-verify: FAIL - ${unrecorded.length} scope(s) do not match their recorded retention floor; only an approved partition drop may remove old rows, and a retained row below the floor means the purge record is false`,
         );
       }
       console.error('audit-verify: the anchor was not advanced');

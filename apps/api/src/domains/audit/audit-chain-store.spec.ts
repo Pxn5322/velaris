@@ -19,12 +19,22 @@ function buildStore() {
   const count = vi.fn().mockResolvedValue(0);
   const findHead = vi.fn().mockResolvedValue(null);
   const findHeads = vi.fn().mockResolvedValue([]);
+  const findFirst = vi.fn().mockResolvedValue(null);
   const prisma = {
-    auditEvent: { findMany: findSealed, count },
+    auditEvent: { findMany: findSealed, count, findFirst },
     auditChain: { findMany: findHeads, findUnique: findHead },
   } as unknown as Client;
   const store = auditChainStore(prisma);
-  return { store, findSealed, findScopes, count, findHead, findHeads, prisma };
+  return {
+    store,
+    findSealed,
+    findScopes,
+    count,
+    findHead,
+    findHeads,
+    findFirst,
+    prisma,
+  };
 }
 
 describe('auditChainStore', () => {
@@ -115,6 +125,27 @@ describe('auditChainStore', () => {
     findHead.mockResolvedValueOnce(null);
     await expect(store.chainHead('tenant:none')).resolves.toBeNull();
     expect(findHead).toHaveBeenCalledWith({ where: { scopeKey: 'platform' } });
+  });
+
+  // The floor claims every row below it was purged, so a retained row below it
+  // is the contradiction the walk must report (D-90).
+  it('reads the lowest retained row below the floor', async () => {
+    const { store, findFirst } = buildStore();
+    findFirst.mockResolvedValue({ chainSeq: 3n });
+
+    await expect(store.retainedBelowFloor('tenant:tenant-a', 5n)).resolves.toBe(
+      3n,
+    );
+    expect(findFirst).toHaveBeenCalledWith({
+      where: { scopeKey: 'tenant:tenant-a', chainSeq: { not: null, lt: 5n } },
+      orderBy: { chainSeq: 'asc' },
+      select: { chainSeq: true },
+    });
+
+    findFirst.mockResolvedValueOnce(null);
+    await expect(
+      store.retainedBelowFloor('tenant:tenant-a', 5n),
+    ).resolves.toBeNull();
   });
 
   it('counts the rows written before the seal', async () => {

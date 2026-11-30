@@ -15,9 +15,11 @@
  * Retention drops whole month partitions (D-90), so the oldest rows of a scope
  * can leave the database and the retained history starts above sequence 1. The
  * head row records a floor: every sequence below it left through an approved
- * purge. The walk starts at the floor, the first retained row's predecessor is
- * the boundary of the retained window, and a first row above the floor without
- * a recorded purge is still a break.
+ * purge, and the purge ledger must hold the record of that drop. The walk
+ * starts at the floor, the first retained row's predecessor is the boundary of
+ * the retained window, a first row above the floor without a recorded purge is
+ * still a break, and a row still retained below the floor contradicts the floor
+ * and fails the scope.
  */
 
 import { createHash } from 'node:crypto';
@@ -280,6 +282,15 @@ export interface AuditChainStore {
   ): Promise<SealedAuditRow[]>;
   chainHead(scopeKey: string): Promise<AuditChainHead | null>;
   /**
+   * Lowest retained sequence below the floor, or null when none is left. The
+   * floor claims every row below it was purged, so a row found here contradicts
+   * it (D-90).
+   */
+  retainedBelowFloor(
+    scopeKey: string,
+    floorSeq: bigint,
+  ): Promise<bigint | null>;
+  /**
    * Unsealed rows, split at the scope's first sealed row. `legacy` rows predate
    * the seal and can never be sealed; `afterSeal` rows are a broken chain.
    * `sealStartedAt` is null while the scope has no sealed row.
@@ -344,6 +355,22 @@ export async function verifyScope(
     head,
   };
   if (!check.ok) return report;
+
+  // The floor is a statement that every row below it left the database. A row
+  // still retained below it means the purge did not remove what the floor
+  // claims, so the retained window is not the one this walk started from and no
+  // gap above it can be trusted (D-90).
+  if (floor > 1n) {
+    const below = await store.retainedBelowFloor(scopeKey, floor);
+    if (below !== null) {
+      return {
+        ...report,
+        ok: false,
+        problem: 'floor',
+        firstMismatchSeq: below,
+      };
+    }
+  }
 
   const headSeq = verifier.lastConsistentSeq;
   // A purge can remove every row of a scope: the head keeps its sequence and

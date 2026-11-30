@@ -233,8 +233,8 @@ model AuditEvent {
 /// database (`npm run audit:verify`); Prisma cannot model either.
 /// Migration 0028 (D-90) adds `floor_seq`: every sequence below it left through
 /// an approved partition drop, so verification starts there instead of
-/// reporting a break after a legitimate purge. The guard keeps it monotonic and
-/// only the purge function moves it.
+/// reporting a break after a legitimate purge. The guard keeps it monotonic, and
+/// migration 0029 requires a matching `audit_purge_ledger` row before it moves.
 model AuditChain {
   scopeKey  String   @id @map("scope_key") @db.VarChar(80)
   lastSeq   BigInt   @map("last_seq")
@@ -244,6 +244,24 @@ model AuditChain {
   updatedAt DateTime @updatedAt @map("updated_at")
 
   @@map("audit_chains")
+}
+
+/// One recorded purge that moved a scope's retention floor (T6.10, D-90).
+/// `audit_purge_expired_partitions` writes it in the same transaction as the
+/// drop, and the head guard refuses a floor rise without it. Migration 0029
+/// makes it append-only: UPDATE, DELETE and TRUNCATE all raise, so a purge
+/// record cannot be rewritten.
+model AuditPurgeLedger {
+  id                BigInt   @id @default(autoincrement())
+  scopeKey          String   @map("scope_key") @db.VarChar(80)
+  floorSeq          BigInt   @map("floor_seq")
+  /// Partitions this purge dropped for the scope.
+  droppedPartitions String[] @map("dropped_partitions")
+  policyPeriodYears Int      @map("policy_period_years")
+  purgedAt          DateTime @default(now()) @map("purged_at")
+
+  @@unique([scopeKey, floorSeq])
+  @@map("audit_purge_ledger")
 }
 
 /// A legal hold blocks every audit purge until it is released (T6.10, D-60).
