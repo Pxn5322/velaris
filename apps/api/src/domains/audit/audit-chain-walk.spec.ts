@@ -66,6 +66,8 @@ class MemoryStore implements AuditChainStore {
 
   readonly ledgerReads: Array<{ scopeKey: string; floorSeq: bigint }> = [];
 
+  readonly partitionReads: string[][] = [];
+
   constructor(
     private readonly rows: Record<string, SealedAuditRow[]>,
     private readonly heads: Record<string, AuditChainHead>,
@@ -75,8 +77,13 @@ class MemoryStore implements AuditChainStore {
     > = {},
     /** Lowest retained sequence the fake store still holds below the floor. */
     private readonly retainedBelow: Record<string, bigint> = {},
-    /** Floors the fake purge ledger holds a record for, per scope. */
-    private readonly ledger: Record<string, bigint[]> = {},
+    /** Purge records the fake ledger holds, per scope. */
+    private readonly ledger: Record<
+      string,
+      Array<{ floorSeq: bigint; droppedPartitions: string[] }>
+    > = {},
+    /** Partitions the fake catalog still holds. */
+    private readonly partitionsThatExist: string[] = [],
   ) {}
 
   async scopes(): Promise<string[]> {
@@ -106,9 +113,20 @@ class MemoryStore implements AuditChainStore {
     return this.retainedBelow[scopeKey] ?? null;
   }
 
-  async hasPurgeRecord(scopeKey: string, floorSeq: bigint): Promise<boolean> {
+  async purgeRecord(
+    scopeKey: string,
+    floorSeq: bigint,
+  ): Promise<{ droppedPartitions: string[] } | null> {
     this.ledgerReads.push({ scopeKey, floorSeq });
-    return (this.ledger[scopeKey] ?? []).includes(floorSeq);
+    const record = (this.ledger[scopeKey] ?? []).find(
+      (entry) => entry.floorSeq === floorSeq,
+    );
+    return record ? { droppedPartitions: record.droppedPartitions } : null;
+  }
+
+  async existingPartitions(names: string[]): Promise<string[]> {
+    this.partitionReads.push(names);
+    return names.filter((name) => this.partitionsThatExist.includes(name));
   }
 
   async unsealedCount(
@@ -366,7 +384,11 @@ describe('verifyScope', () => {
       },
       {},
       {},
-      { 'tenant:tenant-a': [5n] },
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 5n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -413,7 +435,11 @@ describe('verifyScope', () => {
       { 'tenant:tenant-a': headWithFloor(3n, 'a'.repeat(64), 4n) },
       {},
       {},
-      { 'tenant:tenant-a': [4n] },
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 4n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -446,7 +472,11 @@ describe('verifyScope', () => {
       { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
       {},
       {},
-      { 'tenant:tenant-a': [5n] },
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 5n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
     );
 
     await verifyScope(store, 'tenant:tenant-a');
@@ -466,7 +496,11 @@ describe('verifyScope', () => {
       { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
       {},
       { 'tenant:tenant-a': 3n },
-      { 'tenant:tenant-a': [5n] },
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 5n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -494,6 +528,7 @@ describe('verifyScope', () => {
 
     expect(store.belowFloorReads).toEqual([]);
     expect(store.ledgerReads).toEqual([]);
+    expect(store.partitionReads).toEqual([]);
   });
 
   // The guard checks for the ledger row only when the floor moves. A floor set
@@ -520,6 +555,61 @@ describe('verifyScope', () => {
     ]);
   });
 
+  // The ledger says the purge dropped these partitions, so a partition it names
+  // that the catalog still holds contradicts the record. The floor is then not
+  // evidence that the rows left (D-90).
+  it('fails a floor whose purge record names a partition that still exists', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+      {},
+      {},
+      {
+        'tenant:tenant-a': [
+          {
+            floorSeq: 5n,
+            droppedPartitions: ['audit_events_2019_01', 'audit_events_2020_01'],
+          },
+        ],
+      },
+      ['audit_events_2020_01'],
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({
+      ok: false,
+      problem: 'floor_partition',
+      firstMismatchSeq: 5n,
+      floor: 5n,
+      sealed: 1,
+    });
+    expect(store.partitionReads).toEqual([
+      ['audit_events_2019_01', 'audit_events_2020_01'],
+    ]);
+  });
+
+  it('accepts a floor whose recorded partitions are all gone', async () => {
+    const five = sealed(5n, 'c'.repeat(64), 'row-5');
+    const store = new MemoryStore(
+      { 'tenant:tenant-a': [five] },
+      { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
+      {},
+      {},
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 5n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
+      ['audit_events_2026_11'],
+    );
+
+    const report = await verifyScope(store, 'tenant:tenant-a');
+
+    expect(report).toMatchObject({ ok: true, problem: null, sealed: 1 });
+  });
+
   it('accepts a floor that its purge ledger record backs', async () => {
     const five = sealed(5n, 'c'.repeat(64), 'row-5');
     const six = sealed(6n, five.eventHash, 'row-6');
@@ -528,7 +618,11 @@ describe('verifyScope', () => {
       { 'tenant:tenant-a': headWithFloor(6n, six.eventHash, 5n) },
       {},
       {},
-      { 'tenant:tenant-a': [5n] },
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 5n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -549,7 +643,11 @@ describe('verifyScope', () => {
       { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
       {},
       {},
-      { 'tenant:tenant-a': [4n] },
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 4n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a');
@@ -566,7 +664,11 @@ describe('verifyScope', () => {
       { 'tenant:tenant-a': headWithFloor(5n, five.eventHash, 5n) },
       {},
       {},
-      { 'tenant:tenant-a': [5n] },
+      {
+        'tenant:tenant-a': [
+          { floorSeq: 5n, droppedPartitions: ['audit_events_2019_01'] },
+        ],
+      },
     );
 
     const report = await verifyScope(store, 'tenant:tenant-a', 500, {

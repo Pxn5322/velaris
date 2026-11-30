@@ -12,12 +12,13 @@ import type {
   AuditActorSnapshot,
   AuditChainHead,
   AuditChainStore,
+  PurgeRecord,
   SealedAuditRow,
 } from './audit-chain.js';
 
 type ChainClient = Pick<
   PrismaClient,
-  'auditEvent' | 'auditChain' | 'auditPurgeLedger'
+  'auditEvent' | 'auditChain' | 'auditPurgeLedger' | '$queryRawUnsafe'
 >;
 
 export function auditChainStore(prisma: ChainClient): AuditChainStore {
@@ -78,12 +79,28 @@ export function auditChainStore(prisma: ChainClient): AuditChainStore {
       return row?.chainSeq ?? null;
     },
 
-    async hasPurgeRecord(scopeKey: string, floorSeq: bigint): Promise<boolean> {
-      const entry = await prisma.auditPurgeLedger.findFirst({
+    async purgeRecord(
+      scopeKey: string,
+      floorSeq: bigint,
+    ): Promise<PurgeRecord | null> {
+      return prisma.auditPurgeLedger.findFirst({
         where: { scopeKey, floorSeq },
-        select: { id: true },
+        select: { droppedPartitions: true },
       });
-      return entry !== null;
+    },
+
+    async existingPartitions(names: string[]): Promise<string[]> {
+      if (names.length === 0) return [];
+      const rows = await prisma.$queryRawUnsafe<Array<{ relname: string }>>(
+        `SELECT c.relname AS relname
+         FROM pg_inherits i
+         JOIN pg_class c ON c.oid = i.inhrelid
+         JOIN pg_class p ON p.oid = i.inhparent
+         WHERE p.relname = 'audit_events'
+           AND c.relname = ANY($1::text[])`,
+        names,
+      );
+      return rows.map((row) => row.relname);
     },
 
     async unsealedCount(scopeKey: string, sealStartedAt: Date | null) {

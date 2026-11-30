@@ -22,7 +22,9 @@
  * and fails the scope. A floor above 1 with no matching ledger row fails as
  * `floor_ledger`: the guard checks the record only when a floor moves, so an
  * older floor, or one written by a role that bypassed the guard, has no
- * evidence and the run must not trust it.
+ * evidence and the run must not trust it. The ledger row must also match the
+ * catalog: a partition it records as dropped that still exists fails the scope
+ * as `floor_partition`, because the rows it names did not leave.
  */
 
 import { createHash } from 'node:crypto';
@@ -75,7 +77,9 @@ export type ChainProblem =
   | 'anchor'
   | 'floor'
   /** A floor above 1 that no purge ledger row backs (D-90). */
-  | 'floor_ledger';
+  | 'floor_ledger'
+  /** A ledger row names a dropped partition that the catalog still holds. */
+  | 'floor_partition';
 
 export interface ChainCheck {
   scopeKey: string;
@@ -301,8 +305,10 @@ export interface AuditChainStore {
     scopeKey: string,
     floorSeq: bigint,
   ): Promise<bigint | null>;
-  /** Whether the purge ledger records the purge that moved this exact floor. */
-  hasPurgeRecord(scopeKey: string, floorSeq: bigint): Promise<boolean>;
+  /** The purge ledger row that moved this exact floor, or null when none. */
+  purgeRecord(scopeKey: string, floorSeq: bigint): Promise<PurgeRecord | null>;
+  /** Which of these names the catalog still holds as `audit_events` partitions. */
+  existingPartitions(names: string[]): Promise<string[]>;
   /**
    * Unsealed rows, split at the scope's first sealed row. `legacy` rows predate
    * the seal and can never be sealed; `afterSeal` rows are a broken chain.
@@ -312,6 +318,11 @@ export interface AuditChainStore {
     scopeKey: string,
     sealStartedAt: Date | null,
   ): Promise<UnsealedRows>;
+}
+
+/** One recorded purge: the floor it moved to and the partitions it dropped. */
+export interface PurgeRecord {
+  droppedPartitions: string[];
 }
 
 export interface UnsealedRows {
@@ -373,13 +384,30 @@ export async function verifyScope(
   // evidence. The guard checks the ledger only when the floor moves, so a floor
   // written before 0029, or by a role that bypassed the guard, carries no
   // record. The run must report that instead of trusting an old floor (D-90).
-  if (floor > 1n && !(await store.hasPurgeRecord(scopeKey, floor))) {
-    return {
-      ...report,
-      ok: false,
-      problem: 'floor_ledger',
-      firstMismatchSeq: floor,
-    };
+  if (floor > 1n) {
+    const record = await store.purgeRecord(scopeKey, floor);
+    if (record === null) {
+      return {
+        ...report,
+        ok: false,
+        problem: 'floor_ledger',
+        firstMismatchSeq: floor,
+      };
+    }
+    // The record says these partitions were dropped. A partition it names that
+    // the catalog still holds contradicts the record, so the rows it claims to
+    // have removed are still there (D-90).
+    const stillPresent = await store.existingPartitions(
+      record.droppedPartitions,
+    );
+    if (stillPresent.length > 0) {
+      return {
+        ...report,
+        ok: false,
+        problem: 'floor_partition',
+        firstMismatchSeq: floor,
+      };
+    }
   }
 
   // The floor is a statement that every row below it left the database. A row
