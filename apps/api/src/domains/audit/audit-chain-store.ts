@@ -15,7 +15,10 @@ import type {
   SealedAuditRow,
 } from './audit-chain.js';
 
-type ChainClient = Pick<PrismaClient, 'auditEvent' | 'auditChain'>;
+type ChainClient = Pick<
+  PrismaClient,
+  'auditEvent' | 'auditChain' | 'auditPurgeLedger'
+>;
 
 export function auditChainStore(prisma: ChainClient): AuditChainStore {
   return {
@@ -73,6 +76,14 @@ export function auditChainStore(prisma: ChainClient): AuditChainStore {
         select: { chainSeq: true },
       });
       return row?.chainSeq ?? null;
+    },
+
+    async hasPurgeRecord(scopeKey: string, floorSeq: bigint): Promise<boolean> {
+      const entry = await prisma.auditPurgeLedger.findFirst({
+        where: { scopeKey, floorSeq },
+        select: { id: true },
+      });
+      return entry !== null;
     },
 
     async unsealedCount(scopeKey: string, sealStartedAt: Date | null) {

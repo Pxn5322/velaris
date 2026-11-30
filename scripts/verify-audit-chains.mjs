@@ -13,7 +13,9 @@
  * database and the retained history starts above sequence 1. The floor records
  * that boundary, the walk starts there, and the anchor keeps the strongest floor
  * it ever verified, so a chain that starts higher without a recorded purge still
- * fails.
+ * fails. A floor above 1 must also have its purge ledger row: the head guard
+ * checks that only when a floor moves, so the run reads the record again and
+ * fails the scope with `problem=floor_ledger` when it is absent.
  *
  * The anchor is a JSON file outside the database (`AUDIT_ANCHOR_FILE`, default
  * `.audit/audit-chain-anchor.json`). The hash chain and its head row live in the
@@ -134,6 +136,14 @@ async function main() {
       if (moved.length > 0) {
         console.error(
           `audit-verify: FAIL - ${moved.length} scope(s) sit below their external anchor at ${anchorPath}`,
+        );
+      }
+      const unbacked = failed.filter(
+        (report) => report.problem === 'floor_ledger',
+      );
+      if (unbacked.length > 0) {
+        console.error(
+          `audit-verify: FAIL - ${unbacked.length} scope(s) have a retention floor with no purge ledger record; only audit_purge_expired_partitions may raise a floor`,
         );
       }
       const unrecorded = failed.filter((report) => report.problem === 'floor');
