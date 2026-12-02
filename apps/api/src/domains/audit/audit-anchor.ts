@@ -143,6 +143,11 @@ export function serializeAuditAnchor(anchor: AuditAnchor): string {
  *
  * The retention floor advances the same way. A purge can move the floor past a
  * head that stayed where it was, so the two move independently (D-90).
+ *
+ * An entry is never removed here. A scope the database no longer lists then keeps
+ * failing every run as `missing`, which is what an unrecorded deletion must do; the
+ * verification job retires an entry only when an operator asks for it and the
+ * database no longer holds the scope (D-91).
  */
 export function advanceAnchor(
   previous: AuditAnchor | null,

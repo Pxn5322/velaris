@@ -25,6 +25,12 @@
  * evidence and the run must not trust it. The ledger row must also match the
  * catalog: a partition it records as dropped that still exists fails the scope
  * as `floor_partition`, because the rows it names did not leave.
+ *
+ * The walk covers the scopes the store lists and the scopes the external anchor
+ * records (D-91). A store lists a scope only while it still holds a row or the
+ * head, so deleting both removed the scope from the walk and its anchor entry was
+ * never compared. A scope with an anchor but no head and no sealed row fails as
+ * `missing`, separately from `anchor`, which is a chain that came back shorter.
  */
 
 import { createHash } from 'node:crypto';
@@ -75,6 +81,11 @@ export type ChainProblem =
   | 'head'
   | 'unsealed'
   | 'anchor'
+  /**
+   * The external anchor records this scope, but the database has no head and no
+   * sealed row left: the whole scope left, not just its oldest rows (D-91).
+   */
+  | 'missing'
   | 'floor'
   /** A floor above 1 that no purge ledger row backs (D-90). */
   | 'floor_ledger'
@@ -456,10 +467,16 @@ export async function verifyScope(
   // the one that was verified before. The external anchor is the only record
   // of that, so a chain below it, or a different hash at its sequence, fails.
   if (anchorProblem(anchor, head) !== null) {
+    // A scope with no head and no retained row is gone, not shortened. Removing
+    // its rows and its head together also removes it from the store's scope
+    // list, so the anchor is the only record left and the report must name the
+    // deletion, not a rewind (D-91).
+    const vanished =
+      head === null && check.sealed === 0 && (anchor?.lastSeq ?? 0n) > 0n;
     return {
       ...report,
       ok: false,
-      problem: 'anchor',
+      problem: vanished ? 'missing' : 'anchor',
       firstMismatchSeq: anchor?.lastSeq ?? null,
     };
   }
@@ -475,7 +492,13 @@ export async function verifyAllScopes(
   batchSize: number = DEFAULT_CHAIN_BATCH,
   anchors: Record<string, AuditAnchorEntry> = {},
 ): Promise<AuditChainReport[]> {
-  const scopes = await store.scopes();
+  // The store lists a scope only while it still holds a row or a head, so a
+  // scope whose rows and head were deleted together would leave the loop and
+  // its anchor entry would never be compared. The anchor is the record of what
+  // was verified before, so the walk covers both sets (D-91).
+  const scopes = [
+    ...new Set([...(await store.scopes()), ...Object.keys(anchors)]),
+  ].sort();
   const reports: AuditChainReport[] = [];
   for (const scopeKey of scopes) {
     const anchor = Object.hasOwn(anchors, scopeKey) ? anchors[scopeKey] : null;
