@@ -17,6 +17,10 @@ name: Audit jobs
 # The chain anchor (D-89) is downloaded from the newest `audit-chain-anchor`
 # artifact before verification and uploaded after a clean run, so each scope's
 # strongest verified head lives outside the database and outside the repository.
+#
+# A missing anchor fails the run (D-93): an absent witness looks the same as a
+# deleted one, so the run must not read its absence as a first run. Dispatch the
+# workflow with `init_anchor` only to record the first anchor.
 
 on:
   schedule:
@@ -24,6 +28,11 @@ on:
     # scheduled jobs.
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      init_anchor:
+        description: 'Record a first chain anchor when no previous artifact exists'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +51,8 @@ jobs:
     timeout-minutes: 15
     env:
       DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      # Only an explicit dispatch may record a first anchor (D-93).
+      AUDIT_ANCHOR_INIT: ${{ inputs.init_anchor && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -91,7 +102,20 @@ jobs:
             gh run download "$run_id" -n audit-chain-anchor -D .audit
             echo "restored the chain anchor from run $run_id"
           else
-            echo "no previous chain anchor: this run records the first one"
+            echo "no previous chain anchor artifact was restored"
+          fi
+
+      # An absent anchor leaves no verified head, so the run must not read the
+      # absence as a first run. Only a dispatch that asks for it may start one.
+      - name: Require the previous chain anchor
+        shell: bash
+        run: |
+          if [ ! -f .audit/audit-chain-anchor.json ]; then
+            if [ "$AUDIT_ANCHOR_INIT" != "1" ]; then
+              echo "::error::the chain anchor is missing; restore it or dispatch this workflow with init_anchor"
+              exit 1
+            fi
+            echo "initializing the first chain anchor because init_anchor is set"
           fi
 
       # One page walk per scope, a head comparison and an anchor comparison;

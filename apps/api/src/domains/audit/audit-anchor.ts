@@ -17,6 +17,11 @@
  * legitimately removes the oldest rows and the verified history then starts
  * above sequence 1. The floor only moves forward and only after a clean run, so
  * a database that reports a lower floor is claiming rows back and fails.
+ *
+ * A missing anchor fails closed (D-93). The file is the only record of what was
+ * verified, so a run that accepts its absence cannot tell a first run from a
+ * deleted witness. The first run is possible only when it says so
+ * (`AUDIT_ANCHOR_INIT=1`), and that request is refused while an anchor exists.
  */
 
 import type { AuditAnchorEntry, AuditChainReport } from './audit-chain.js';
@@ -32,6 +37,32 @@ export interface AuditAnchor {
   updatedAt: string;
   /** The newest verified head and retention floor of each scope, by scope key. */
   scopes: Record<string, AuditAnchorEntry>;
+}
+
+/**
+ * The anchor a run may start from. A missing file fails closed, because an
+ * absent witness cannot be told apart from a deleted one: the first run is
+ * possible only when it explicitly asks to initialize an anchor, and an
+ * initialization never overwrites an existing anchor.
+ */
+export function startAnchor(
+  previous: AuditAnchor | null,
+  initialize: boolean,
+): AuditAnchor {
+  if (previous === null) {
+    if (!initialize) {
+      throw new Error(
+        'audit anchor file is missing; set AUDIT_ANCHOR_INIT=1 only for the first run, because an absent anchor leaves no verified head to compare',
+      );
+    }
+    return { version: 1, updatedAt: '', scopes: {} };
+  }
+  if (initialize) {
+    throw new Error(
+      'AUDIT_ANCHOR_INIT is set but an anchor already exists; an existing anchor is never reset',
+    );
+  }
+  return previous;
 }
 
 const HASH_PATTERN = /^[0-9a-f]{64}$/;

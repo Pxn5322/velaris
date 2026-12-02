@@ -14,6 +14,7 @@ import {
   advanceAnchor,
   parseAuditAnchor,
   serializeAuditAnchor,
+  startAnchor,
   type AuditAnchor,
   type AuditAnchorEntry,
 } from './audit-anchor.js';
@@ -244,6 +245,37 @@ describe('anchorProblem', () => {
         floorSeq: 41n,
       }),
     ).toBe(null);
+  });
+});
+
+describe('startAnchor', () => {
+  const stored: AuditAnchor = {
+    version: 1,
+    updatedAt: NOW.toISOString(),
+    scopes: { platform: entry(3, HASH_A) },
+  };
+
+  // An absent anchor has no verified head, so accepting the run would turn a
+  // deleted witness into a first run (D-93).
+  it('fails a run with no anchor that did not ask to initialize one', () => {
+    expect(() => startAnchor(null, false)).toThrow(/AUDIT_ANCHOR_INIT/);
+  });
+
+  it('starts an empty anchor when the run explicitly initializes one', () => {
+    expect(startAnchor(null, true)).toEqual({
+      version: 1,
+      updatedAt: '',
+      scopes: {},
+    });
+  });
+
+  it('keeps the stored anchor on an ordinary run', () => {
+    expect(startAnchor(stored, false)).toBe(stored);
+  });
+
+  // Initializing over an existing anchor would drop every verified head.
+  it('refuses to initialize over a stored anchor', () => {
+    expect(() => startAnchor(stored, true)).toThrow(/already exists/);
   });
 });
 
