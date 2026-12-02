@@ -657,6 +657,32 @@ describe('verifyScope', () => {
 
   // The floor is part of the external record: a database that presents a lower
   // floor is claiming rows back that retention already removed.
+  // A scope with no head and no sealed row is gone, not shortened. The report
+  // must name that case, because the operational answer differs: a returned row
+  // set is a rewrite, a vanished scope is a deletion (D-91).
+  it('reports a vanished scope as missing, not as a shortened chain', async () => {
+    const report = await verifyScope(
+      new MemoryStore({}, {}),
+      'tenant:gone',
+      500,
+      {
+        lastSeq: 3n,
+        lastHash: 'a'.repeat(64),
+        floorSeq: 1n,
+      },
+    );
+
+    expect(report).toMatchObject({
+      scopeKey: 'tenant:gone',
+      ok: false,
+      problem: 'missing',
+      sealed: 0,
+      floor: 1n,
+      head: null,
+      firstMismatchSeq: 3n,
+    });
+  });
+
   it('fails a scope whose floor sits below the anchor floor', async () => {
     const five = sealed(5n, 'c'.repeat(64), 'row-5');
     const store = new MemoryStore(
@@ -743,5 +769,43 @@ describe('verifyAllScopes', () => {
 
     expect(reports.map((report) => report.ok)).toEqual([false, true]);
     expect(reports[0].problem).toBe('anchor');
+  });
+
+  // The store lists a scope only while it still holds a row or a head, so a
+  // deletion of both removes the scope from the loop and its anchor entry was
+  // never compared. The anchor is the only record that the scope existed, so the
+  // run must check it too (D-91).
+  it('checks a scope that only the external anchor still remembers', async () => {
+    const reports = await verifyAllScopes(new MemoryStore({}, {}), 500, {
+      'tenant:gone': { lastSeq: 5n, lastHash: 'a'.repeat(64), floorSeq: 1n },
+    });
+
+    expect(reports).toHaveLength(1);
+    expect(reports[0]).toMatchObject({
+      scopeKey: 'tenant:gone',
+      ok: false,
+      problem: 'missing',
+      sealed: 0,
+      head: null,
+      firstMismatchSeq: 5n,
+    });
+  });
+
+  it('walks the stored scopes and the anchored scopes in one order', async () => {
+    const one = sealed(1n, null, 'row-1');
+    const store = new MemoryStore(
+      { 'tenant:b': [one] },
+      { 'tenant:b': headOf([one]) },
+    );
+
+    const reports = await verifyAllScopes(store, 500, {
+      'tenant:a': { lastSeq: 2n, lastHash: 'a'.repeat(64), floorSeq: 1n },
+      'tenant:b': { lastSeq: 1n, lastHash: one.eventHash, floorSeq: 1n },
+    });
+
+    expect(reports.map((report) => [report.scopeKey, report.problem])).toEqual([
+      ['tenant:a', 'missing'],
+      ['tenant:b', null],
+    ]);
   });
 });

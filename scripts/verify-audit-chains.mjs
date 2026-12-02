@@ -27,9 +27,19 @@
  * where the database role cannot write: the nightly workflow stores it as a
  * GitHub artifact, not in the repository.
  *
+ * The walk covers the scopes the database lists and the scopes the anchor
+ * records. A scope is listed only while it still holds a row or a head, so a
+ * deletion of both would remove it from the loop and its anchor entry would
+ * never be compared; the union closes that gap. Such a scope fails with
+ * `problem=missing`, separately from `problem=anchor`, which means a chain came
+ * back shorter. When a scope legitimately left the database, retire it with
+ * `--retire <scope key>`, which only removes an anchored scope the database no
+ * longer reports.
+ *
  * Usage:
  *   npm run audit:verify
  *   AUDIT_ANCHOR_FILE=/secure/path/anchor.json DATABASE_URL=... node scripts/verify-audit-chains.mjs
+ *   AUDIT_ANCHOR_FILE=/secure/path/anchor.json DATABASE_URL=... node scripts/verify-audit-chains.mjs --retire tenant:<uuid>
  *
  * Required environment: DATABASE_URL. The job only reads the database; it
  * prints no secret and changes no row.
@@ -75,10 +85,53 @@ async function writeAnchor(path, anchor) {
   await rename(temporary, path);
 }
 
+/**
+ * Removes one scope from the anchor after its rows and its head left the
+ * database. A missing scope fails every run, so retirement is a deliberate and
+ * recorded act: the scope must be present in the anchor and absent from the
+ * database, and both other cases are refused.
+ */
+async function retireScope(store, path, anchor, scopeKey) {
+  if (!anchor || !Object.hasOwn(anchor.scopes, scopeKey)) {
+    throw new Error(
+      `scope ${scopeKey} is not in ${path}, so there is nothing to retire`,
+    );
+  }
+  const live = await store.scopes();
+  if (live.includes(scopeKey)) {
+    throw new Error(
+      `scope ${scopeKey} still exists in the database, so it cannot be retired`,
+    );
+  }
+  const entry = anchor.scopes[scopeKey];
+  const scopes = { ...anchor.scopes };
+  delete scopes[scopeKey];
+  await writeAnchor(path, {
+    ...anchor,
+    updatedAt: new Date().toISOString(),
+    scopes,
+  });
+  console.log(
+    `audit-verify: retired ${scopeKey} (anchored head ${entry.lastSeq}, floor ${entry.floorSeq}) from ${path}`,
+  );
+  console.log(
+    'audit-verify: the database has no head and no row for this scope, so no run can compare it',
+  );
+}
+
 async function main() {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
     console.error('audit-verify: DATABASE_URL is required');
+    process.exitCode = 2;
+    return;
+  }
+  const retireIndex = process.argv.indexOf('--retire');
+  const retireKey = retireIndex === -1 ? null : process.argv[retireIndex + 1];
+  if (retireIndex !== -1 && (!retireKey || retireKey.startsWith('--'))) {
+    console.error(
+      'audit-verify: --retire needs a scope key, for example --retire tenant:<uuid>',
+    );
     process.exitCode = 2;
     return;
   }
@@ -89,8 +142,13 @@ async function main() {
     adapter: new PrismaPg({ connectionString: databaseUrl }),
   });
   try {
+    const store = auditChainStore(prisma);
+    if (retireKey !== null) {
+      await retireScope(store, anchorPath, anchor, retireKey);
+      return;
+    }
     const reports = await verifyAllScopes(
-      auditChainStore(prisma),
+      store,
       DEFAULT_CHAIN_BATCH,
       anchor?.scopes ?? {},
     );
@@ -146,6 +204,12 @@ async function main() {
       if (unbacked.length > 0) {
         console.error(
           `audit-verify: FAIL - ${unbacked.length} scope(s) have a retention floor with no purge ledger record; only audit_purge_expired_partitions may raise a floor`,
+        );
+      }
+      const vanished = failed.filter((report) => report.problem === 'missing');
+      if (vanished.length > 0) {
+        console.error(
+          `audit-verify: FAIL - ${vanished.length} scope(s) are recorded in the anchor but have no head and no sealed row left in the database; retire a scope that legitimately left with --retire`,
         );
       }
       const stale = failed.filter(
