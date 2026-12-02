@@ -10,6 +10,12 @@ name: Audit jobs
 # root and the committed Supabase CA is relative:
 #   ...?sslmode=verify-full&sslrootcert=certs/supabase-root-2021.crt
 #
+# The host must be IPv4. GitHub-hosted runners have no IPv6 route, and
+# `db.<project-ref>.supabase.co` publishes only an IPv6 address, so a direct URL
+# fails here with `connect ENETUNREACH 2406:...` while it works locally. The
+# secret therefore uses the Supabase session-mode pooler
+# (`aws-0-<region>.pooler.supabase.com:5432`, user `postgres.<project-ref>`).
+#
 # Both commands exit non-zero on any fault and neither writes an audit row, so
 # a red run means an operator must look. This is not a push or pull-request
 # check: the database is not part of the build gate.
