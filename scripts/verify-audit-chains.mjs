@@ -27,6 +27,12 @@
  * where the database role cannot write: the nightly workflow stores it as a
  * GitHub artifact, not in the repository.
  *
+ * A missing anchor fails closed (D-93). An absent file and a deleted file look
+ * the same, so the run refuses to treat absence as a first run unless the
+ * operator asks for one with `AUDIT_ANCHOR_INIT=1`; that request is itself
+ * refused while an anchor exists. An unreadable or corrupt anchor also fails the
+ * run, because it cannot be compared with.
+ *
  * The walk covers the scopes the database lists and the scopes the anchor
  * records. A scope is listed only while it still holds a row or a head, so a
  * deletion of both would remove it from the loop and its anchor entry would
@@ -45,8 +51,9 @@
  * prints no secret and changes no row.
  *
  * Exit codes: 0 = every chain verified, 1 = at least one chain failed, the
- * anchor could not be read or written, or the database could not be read (fails
- * closed), 2 = DATABASE_URL is missing.
+ * anchor is missing without `AUDIT_ANCHOR_INIT=1`, could not be read or written,
+ * or the database could not be read (fails closed), 2 = DATABASE_URL is missing
+ * or `--retire` has no scope key.
  */
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -62,6 +69,7 @@ import {
   advanceAnchor,
   parseAuditAnchor,
   serializeAuditAnchor,
+  startAnchor,
 } from '../apps/api/src/domains/audit/audit-anchor.ts';
 
 const DEFAULT_ANCHOR_FILE = '.audit/audit-chain-anchor.json';
@@ -136,7 +144,12 @@ async function main() {
     return;
   }
   const anchorPath = process.env.AUDIT_ANCHOR_FILE ?? DEFAULT_ANCHOR_FILE;
-  const anchor = await readAnchor(anchorPath);
+  // A missing file fails closed unless this run explicitly records the first
+  // anchor, and an initialization never overwrites an existing anchor (D-93).
+  const anchor = startAnchor(
+    await readAnchor(anchorPath),
+    process.env.AUDIT_ANCHOR_INIT === '1',
+  );
 
   const prisma = new PrismaClient({
     adapter: new PrismaPg({ connectionString: databaseUrl }),

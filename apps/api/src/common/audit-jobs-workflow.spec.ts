@@ -79,6 +79,25 @@ describe('scheduled audit jobs workflow', () => {
     expect(yaml).toContain('actions/upload-artifact');
   });
 
+  // A missing anchor has no verified head, so a run that accepts it cannot tell
+  // a first run from a deleted witness. The workflow therefore fails when the
+  // file is absent unless an operator dispatches it to initialize one (D-93).
+  it('fails a run whose previous anchor is missing unless it initializes one', () => {
+    const yaml = workflow();
+    const restore = yaml.indexOf('Restore the previous chain anchor');
+    const guard = yaml.indexOf('Require the previous chain anchor');
+    const verify = yaml.indexOf('npm run audit:verify');
+
+    expect(guard).toBeGreaterThan(restore);
+    expect(verify).toBeGreaterThan(guard);
+    expect(yaml).toContain('init_anchor');
+    expect(yaml).toContain('AUDIT_ANCHOR_INIT');
+    expect(yaml).toContain('::error::');
+    // A first run is an explicit dispatch choice, not the default.
+    expect(yaml).toMatch(/init_anchor:[\s\S]*?default: false/);
+    expect(yaml).not.toContain('this run records the first one');
+  });
+
   it('keeps the anchor out of the repository and off a failed run', () => {
     const yaml = workflow();
     const keep = yaml.indexOf('Keep the chain anchor');
