@@ -24,7 +24,12 @@
  * older floor, or one written by a role that bypassed the guard, has no
  * evidence and the run must not trust it. The ledger row must also match the
  * catalog: a partition it records as dropped that still exists fails the scope
- * as `floor_partition`, because the rows it names did not leave.
+ * as `floor_partition`, because the rows it names did not leave. The record must
+ * also account for the movement: it carries the floor the scope started from and
+ * the sealed rows each dropped partition held, and a record whose counts do not
+ * add up to the rise fails as `floor_count` (D-95). A row written before 0031
+ * has no count at all, which cannot prove a movement either, so it fails the
+ * same way instead of reading as a purge that removed nothing.
  *
  * The walk covers the scopes the store lists and the scopes the external anchor
  * records (D-91). A store lists a scope only while it still holds a row or the
@@ -90,7 +95,12 @@ export type ChainProblem =
   /** A floor above 1 that no purge ledger row backs (D-90). */
   | 'floor_ledger'
   /** A ledger row names a dropped partition that the catalog still holds. */
-  | 'floor_partition';
+  | 'floor_partition'
+  /**
+   * A ledger row whose sealed row count does not account for its floor rise, or
+   * a row written before 0031 that records no count (D-95).
+   */
+  | 'floor_count';
 
 export interface ChainCheck {
   scopeKey: string;
@@ -331,9 +341,47 @@ export interface AuditChainStore {
   ): Promise<UnsealedRows>;
 }
 
-/** One recorded purge: the floor it moved to and the partitions it dropped. */
+/** One recorded purge: the floor it moved to and the rows it removed. */
 export interface PurgeRecord {
   droppedPartitions: string[];
+  /** The floor the scope started from; null on a row written before 0031. */
+  priorFloorSeq: bigint | null;
+  /** Sealed rows the dropped partitions held; null before 0031. */
+  sealedRows: bigint | null;
+  /** Sealed rows per dropped partition, in the order of the names. */
+  droppedSealedRows: bigint[] | null;
+}
+
+/**
+ * Whether a purge record accounts for the floor it claims. The record names the
+ * floor the scope started from and the sealed rows each dropped partition held,
+ * so the movement is `floorSeq - priorFloorSeq` and the per-partition counts
+ * must add up to it (D-95). A row written before 0031 has no count: it cannot
+ * prove the movement, and reading the absence as zero would accept a floor that
+ * removed rows nobody counted.
+ */
+export function purgeMovementBacked(
+  record: PurgeRecord,
+  floorSeq: bigint,
+): boolean {
+  const { priorFloorSeq, sealedRows, droppedSealedRows } = record;
+  if (
+    priorFloorSeq === null ||
+    sealedRows === null ||
+    droppedSealedRows === null
+  ) {
+    return false;
+  }
+  if (droppedSealedRows.length !== record.droppedPartitions.length) {
+    return false;
+  }
+  const counted = droppedSealedRows.reduce((total, rows) => total + rows, 0n);
+  return (
+    priorFloorSeq >= 1n &&
+    priorFloorSeq < floorSeq &&
+    sealedRows === counted &&
+    sealedRows === floorSeq - priorFloorSeq
+  );
 }
 
 export interface UnsealedRows {
@@ -416,6 +464,18 @@ export async function verifyScope(
         ...report,
         ok: false,
         problem: 'floor_partition',
+        firstMismatchSeq: floor,
+      };
+    }
+    // The record must account for the whole movement: the floor moved from the
+    // floor the row names, and the sealed rows it counted per partition must add
+    // up to that movement. A record that does not add up describes some other
+    // purge, and a row written before 0031 has no count to check (D-95).
+    if (!purgeMovementBacked(record, floor)) {
+      return {
+        ...report,
+        ok: false,
+        problem: 'floor_count',
         firstMismatchSeq: floor,
       };
     }

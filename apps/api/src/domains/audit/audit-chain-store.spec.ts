@@ -163,18 +163,48 @@ describe('auditChainStore', () => {
     const { store, findLedger } = buildStore();
     findLedger.mockResolvedValue({
       droppedPartitions: ['audit_events_2019_01'],
+      priorFloorSeq: 1n,
+      sealedRows: 4n,
+      droppedSealedRows: [4n],
     });
 
     await expect(store.purgeRecord('tenant:tenant-a', 5n)).resolves.toEqual({
       droppedPartitions: ['audit_events_2019_01'],
+      priorFloorSeq: 1n,
+      sealedRows: 4n,
+      droppedSealedRows: [4n],
     });
     expect(findLedger).toHaveBeenCalledWith({
       where: { scopeKey: 'tenant:tenant-a', floorSeq: 5n },
-      select: { droppedPartitions: true },
+      select: {
+        droppedPartitions: true,
+        priorFloorSeq: true,
+        sealedRows: true,
+        droppedSealedRows: true,
+      },
     });
 
     findLedger.mockResolvedValueOnce(null);
     await expect(store.purgeRecord('tenant:tenant-a', 5n)).resolves.toBeNull();
+  });
+
+  // A row written before 0031 has no counts, and the reader must report that
+  // absence rather than a zero the walk would read as a movement (D-95).
+  it('reads a purge ledger row that records no sealed row count', async () => {
+    const { store, findLedger } = buildStore();
+    findLedger.mockResolvedValue({
+      droppedPartitions: ['audit_events_2019_01'],
+      priorFloorSeq: null,
+      sealedRows: null,
+      droppedSealedRows: [],
+    });
+
+    await expect(store.purgeRecord('tenant:tenant-a', 5n)).resolves.toEqual({
+      droppedPartitions: ['audit_events_2019_01'],
+      priorFloorSeq: null,
+      sealedRows: null,
+      droppedSealedRows: [],
+    });
   });
 
   // The record must match the catalog: a partition it calls dropped cannot
