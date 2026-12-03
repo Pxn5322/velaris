@@ -1,0 +1,86 @@
+/**
+ * The runnable audit purge probe (T6.10; D-90, D-95, D-97).
+ *
+ * The purge function's per-partition counts were first proven by a throwaway
+ * script. A throwaway proof cannot be rerun, so the probe is a committed script:
+ * it approves the retention policy only inside one transaction, creates the old
+ * month partitions, calls `audit_purge_expired_partitions`, checks the ledger
+ * row it writes and the walk that reads it, and rolls everything back.
+ *
+ * These tests read the committed script, so a probe that commits its rows,
+ * skips the purge function or drops the two-partition case fails here.
+ */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const SCRIPT_PATH = fileURLToPath(
+  new URL('../../../../scripts/probe-audit-purge.mjs', import.meta.url),
+);
+const PACKAGE_PATH = fileURLToPath(
+  new URL('../../../../package.json', import.meta.url),
+);
+
+function script(): string {
+  return readFileSync(SCRIPT_PATH, 'utf8');
+}
+
+describe('D-97 audit purge probe', () => {
+  it('runs the purge function inside one transaction and rolls it back', () => {
+    const text = script();
+
+    expect(text).toMatch(/audit_purge_expired_partitions\(now\(\)\)/);
+    expect(text).toMatch(/\$transaction\(/);
+    // The evidence leaves the transaction through a sentinel and a rollback, so
+    // a probe run cannot change the database.
+    expect(text).toMatch(/throw new Rollback\(/);
+    expect(text).toMatch(/catch \(error\)/);
+  });
+
+  it('approves the retention policy only inside that transaction', () => {
+    const text = script();
+    const transaction = text.indexOf('$transaction(');
+    const approval = text.indexOf('UPDATE "audit_retention_policy"');
+
+    expect(approval).toBeGreaterThan(transaction);
+    expect(text).toMatch(/"approved_at" = now\(\)/);
+    // The approval must undo itself by rolling back, never by an update.
+    expect(text).not.toMatch(/SET "approved_at" = NULL/);
+  });
+
+  it('drops one scope from two partitions and another from one', () => {
+    const text = script();
+
+    // Both cases are the probe's expectations: four rows into a floor of four
+    // for the single-partition scope, six into a floor of six for the scope in
+    // two partitions, whose recorded counts must add up to five.
+    expect(text).toMatch(/floor: 4n/);
+    expect(text).toMatch(/sealed: 3n/);
+    expect(text).toMatch(/floor: 6n/);
+    expect(text).toMatch(/sealed: 5n/);
+    // GREATEST keeps the higher floor when a scope sits in both partitions.
+    expect(text).toMatch(/GREATEST|highest floor/);
+  });
+
+  it('checks the ledger row, the head and the walk', () => {
+    const text = script();
+
+    expect(text).toMatch(/purgeRecord\(/);
+    expect(text).toMatch(/chainHead\(/);
+    expect(text).toMatch(/verifyScope\(/);
+    expect(text).toMatch(/droppedSealedRows/);
+    expect(text).toMatch(/priorFloorSeq/);
+  });
+
+  it('is wired as npm run audit:purge-probe and refuses without DATABASE_URL', () => {
+    const scripts = JSON.parse(readFileSync(PACKAGE_PATH, 'utf8')).scripts as
+      Record<string, string> | undefined;
+
+    expect(scripts?.['audit:purge-probe']).toContain(
+      'scripts/probe-audit-purge.mjs',
+    );
+    expect(script()).toMatch(/DATABASE_URL is required/);
+    expect(script()).toMatch(/process\.exitCode = 2/);
+  });
+});

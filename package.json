@@ -23,6 +23,7 @@
     "audit:check": "node scripts/check-audit-baseline.mjs",
     "audit:verify": "node --env-file-if-exists=.env scripts/verify-audit-chains.mjs",
     "audit:partitions": "node --env-file-if-exists=.env scripts/ensure-audit-partitions.mjs",
+    "audit:purge-probe": "node --env-file-if-exists=.env scripts/probe-audit-purge.mjs",
     "inventory:check": "node scripts/check-route-inventory.mjs",
     "inventory:test": "node --test scripts/check-route-inventory.spec.mjs",
     "e2e": "npm run test:e2e --workspace apps/api",
