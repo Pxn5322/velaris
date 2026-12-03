@@ -17,7 +17,16 @@
  * checks that only when a floor moves, so the run reads the record again and
  * fails the scope with `problem=floor_ledger` when it is absent. The record
  * must match the database too: a partition it calls dropped that the catalog
- * still holds fails the scope with `problem=floor_partition`.
+ * still holds fails the scope with `problem=floor_partition`. The record also
+ * carries the floor the scope started from and the sealed rows each dropped
+ * partition held, so the run can check that the movement and those counts
+ * agree: a record that does not add up fails the scope with
+ * `problem=floor_count`, and a row written before migration 0031, which has no
+ * count, fails the same way instead of reading as zero (D-95).
+ *
+ * The output names the database target it read, as host, port and database,
+ * and never the user, the password or a query parameter, so a green log says
+ * which host was verified without carrying a credential (D-96).
  *
  * The anchor is a JSON file outside the database (`AUDIT_ANCHOR_FILE`, default
  * `.audit/audit-chain-anchor.json`). The hash chain and its head row live in the
@@ -65,6 +74,7 @@ import {
   verifyAllScopes,
 } from '../apps/api/src/domains/audit/audit-chain.ts';
 import { auditChainStore } from '../apps/api/src/domains/audit/audit-chain-store.ts';
+import { databaseTargetLabel } from '../apps/api/src/domains/audit/audit-database-target.ts';
 import {
   advanceAnchor,
   parseAuditAnchor,
@@ -134,6 +144,9 @@ async function main() {
     process.exitCode = 2;
     return;
   }
+  // Which host this run reads, without a credential: the nightly job uses the
+  // pooler and a local run the direct host (D-94, D-96).
+  console.log(`audit-verify: database target ${databaseTargetLabel(databaseUrl)}`);
   const retireIndex = process.argv.indexOf('--retire');
   const retireKey = retireIndex === -1 ? null : process.argv[retireIndex + 1];
   if (retireIndex !== -1 && (!retireKey || retireKey.startsWith('--'))) {
@@ -223,6 +236,14 @@ async function main() {
       if (vanished.length > 0) {
         console.error(
           `audit-verify: FAIL - ${vanished.length} scope(s) are recorded in the anchor but have no head and no sealed row left in the database; retire a scope that legitimately left with --retire`,
+        );
+      }
+      const uncounted = failed.filter(
+        (report) => report.problem === 'floor_count',
+      );
+      if (uncounted.length > 0) {
+        console.error(
+          `audit-verify: FAIL - ${uncounted.length} scope(s) have a purge ledger row whose sealed row count does not account for its floor rise; the record must say how many sealed rows each dropped partition held, and they must add up to the movement`,
         );
       }
       const stale = failed.filter(

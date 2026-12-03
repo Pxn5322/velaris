@@ -20,6 +20,9 @@ name: Audit jobs
 # a red run means an operator must look. This is not a push or pull-request
 # check: the database is not part of the build gate.
 #
+# The verify step prints the database target it read, as host, port and database
+# and never a credential, so a green log says which host the run covered (D-96).
+#
 # The chain anchor (D-89) is downloaded from the newest `audit-chain-anchor`
 # artifact before verification and uploaded after a clean run, so each scope's
 # strongest verified head lives outside the database and outside the repository.

@@ -258,6 +258,13 @@ model AuditPurgeLedger {
   floorSeq          BigInt   @map("floor_seq")
   /// Partitions this purge dropped for the scope.
   droppedPartitions String[] @map("dropped_partitions")
+  /// The floor the scope started from; null on a row written before 0031.
+  priorFloorSeq     BigInt?  @map("prior_floor_seq")
+  /// Sealed rows the dropped partitions held; null before 0031.
+  sealedRows        BigInt?  @map("sealed_rows")
+  /// Sealed rows per dropped partition, in the order of the names. Empty on a
+  /// row written before 0031, which records no count at all.
+  droppedSealedRows BigInt[] @map("dropped_sealed_rows")
   policyPeriodYears Int      @map("policy_period_years")
   purgedAt          DateTime @default(now()) @map("purged_at")
 

@@ -83,9 +83,16 @@ export function auditChainStore(prisma: ChainClient): AuditChainStore {
       scopeKey: string,
       floorSeq: bigint,
     ): Promise<PurgeRecord | null> {
+      // A row written before 0031 has no counts, and the walk must see that
+      // absence rather than a zero that reads as a movement (D-95).
       return prisma.auditPurgeLedger.findFirst({
         where: { scopeKey, floorSeq },
-        select: { droppedPartitions: true },
+        select: {
+          droppedPartitions: true,
+          priorFloorSeq: true,
+          sealedRows: true,
+          droppedSealedRows: true,
+        },
       });
     },
 
