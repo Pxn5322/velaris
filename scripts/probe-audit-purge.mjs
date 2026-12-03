@@ -203,9 +203,11 @@ async function main() {
   });
   const failures = [];
   const check = (label, actual, expected) => {
+    // A bigint only equals a bigint: the ledger counts and the head floor are
+    // bigints, so a number that prints the same is a defect, not a match.
     const same =
       typeof actual === 'bigint' || typeof expected === 'bigint'
-        ? String(actual) === String(expected)
+        ? actual === expected
         : text(actual) === text(expected);
     if (!same) {
       failures.push(`${label}: expected ${text(expected)}, got ${text(actual)}`);
@@ -240,7 +242,9 @@ async function main() {
       old1: addMonths(monthStart(cutoff), -1),
       kept: monthStart(now),
     };
-    const dropped = [partitionName(months.old2), partitionName(months.old1)];
+    // Oldest first: this order creates the partitions and names them.
+    const droppedMonths = [months.old2, months.old1];
+    const dropped = droppedMonths.map(partitionName);
     const ledgerBefore = await prisma.auditPurgeLedger.count();
 
     console.log(
@@ -257,7 +261,7 @@ async function main() {
              SET "approved_by" = '${PROBE}', "approved_at" = now()
              WHERE "id" = 'platform'`,
           );
-          for (const month of [months.old2, months.old1]) {
+          for (const month of droppedMonths) {
             const end = addMonths(month, 1);
             await tx.$executeRawUnsafe(
               `CREATE TABLE "${partitionName(month)}"
@@ -265,9 +269,7 @@ async function main() {
                FOR VALUES FROM ('${isoDay(month)}') TO ('${isoDay(end)}')`,
             );
           }
-          console.log(
-            `${PROBE}: created ${dropped.slice().reverse().join(', ')}`,
-          );
+          console.log(`${PROBE}: created ${dropped.join(', ')}`);
 
           const seeded = [];
           for (const scope of SCOPES) {
