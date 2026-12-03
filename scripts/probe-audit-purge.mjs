@@ -46,6 +46,10 @@ import {
   verifyScope,
 } from '../apps/api/src/domains/audit/audit-chain.ts';
 import { auditChainStore } from '../apps/api/src/domains/audit/audit-chain-store.ts';
+import {
+  probeValueText,
+  sameValue,
+} from '../apps/api/src/common/audit-probe-check.ts';
 
 const PROBE = 'audit-purge-probe';
 
@@ -113,11 +117,6 @@ const SCOPES = [
     },
   },
 ];
-
-const text = (value) =>
-  JSON.stringify(value, (_key, member) =>
-    typeof member === 'bigint' ? `${member}n` : member,
-  );
 
 async function seedScope(tx, scope, months) {
   const scopeKey = `tenant:${scope.tenantId}`;
@@ -203,14 +202,10 @@ async function main() {
   });
   const failures = [];
   const check = (label, actual, expected) => {
-    // A bigint only equals a bigint: the ledger counts and the head floor are
-    // bigints, so a number that prints the same is a defect, not a match.
-    const same =
-      typeof actual === 'bigint' || typeof expected === 'bigint'
-        ? actual === expected
-        : text(actual) === text(expected);
-    if (!same) {
-      failures.push(`${label}: expected ${text(expected)}, got ${text(actual)}`);
+    if (!sameValue(actual, expected)) {
+      failures.push(
+        `${label}: expected ${probeValueText(expected)}, got ${probeValueText(actual)}`,
+      );
     }
   };
 

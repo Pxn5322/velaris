@@ -12,6 +12,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { sameValue } from './audit-probe-check.js';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -71,6 +72,15 @@ describe('D-97 audit purge probe', () => {
     expect(text).toMatch(/verifyScope\(/);
     expect(text).toMatch(/droppedSealedRows/);
     expect(text).toMatch(/priorFloorSeq/);
+  });
+
+  it('fails a bigint compared with a number', () => {
+    // The ledger counts and the head floor arrive as bigints, and a number
+    // prints the same as the bigint it must not match.
+    expect(sameValue(4n, 4n)).toBe(true);
+    expect(sameValue(4, 4)).toBe(true);
+    expect(sameValue(4n, 4)).toBe(false);
+    expect(sameValue(4, 4n)).toBe(false);
   });
 
   it('is wired as npm run audit:purge-probe and refuses without DATABASE_URL', () => {
