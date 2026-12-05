@@ -122,6 +122,19 @@ describe('D-97 audit purge probe', () => {
     expect(text).toMatch(/negative control reported/);
   });
 
+  it('prints the rollback confirmation before the failure lines', () => {
+    const text = script();
+
+    // A failing run must show that it kept nothing, so the rollback line comes
+    // before the gate that prints the failures. This is the only order check
+    // here, and it reads two anchors rather than the whole script.
+    const rolledBack = text.indexOf('no probe row, head or tenant left');
+    const failed = text.indexOf('expectation(s) did not hold');
+
+    expect(rolledBack).toBeGreaterThan(0);
+    expect(failed).toBeGreaterThan(rolledBack);
+  });
+
   it('checks the ledger row, the head and the walk', () => {
     const text = script();
 
