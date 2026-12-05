@@ -19,6 +19,11 @@
  *   SHA-256 hash over its content, position and predecessor. The chain head
  *   row reserves the sequence and keeps its lock until the new hash is
  *   stored, so two writers cannot take the same position.
+ *
+ * The two head writes go through the security-definer functions migration 0032
+ * adds (D-103). The API's role has INSERT and SELECT on the audit tables and no
+ * UPDATE, so it cannot write the head row itself; the functions run as the
+ * table owner and the head guard still checks each transition.
  */
 
 import { Inject, Injectable } from '@nestjs/common';
@@ -64,21 +69,17 @@ export class AuditService {
       // Reserving the sequence on the head row holds its lock until commit,
       // so a concurrent writer waits here instead of taking the same number.
       const reserved = await tx.$queryRaw<
-        Array<{ last_seq: bigint; last_hash: string | null }>
+        Array<{ reserved_seq: bigint; reserved_hash: string | null }>
       >`
-        INSERT INTO "audit_chains" ("scope_key", "last_seq", "last_hash", "updated_at")
-        VALUES (${scopeKey}, 1, NULL, CURRENT_TIMESTAMP)
-        ON CONFLICT ("scope_key") DO UPDATE
-          SET "last_seq" = "audit_chains"."last_seq" + 1,
-              "updated_at" = CURRENT_TIMESTAMP
-        RETURNING "last_seq", "last_hash"
+        SELECT "reserved_seq", "reserved_hash"
+        FROM "audit_reserve_chain_seq"(${scopeKey})
       `;
       const head = reserved[0];
       if (!head) {
         throw new Error('audit chain head was not reserved');
       }
-      const chainSeq = BigInt(head.last_seq);
-      const prevHash = head.last_hash ?? null;
+      const chainSeq = BigInt(head.reserved_seq);
+      const prevHash = head.reserved_hash ?? null;
       const eventHash = auditEventHash(
         {
           id,
@@ -120,12 +121,12 @@ export class AuditService {
         },
       });
 
-      const advanced = await tx.$executeRaw`
-        UPDATE "audit_chains"
-        SET "last_hash" = ${eventHash}, "updated_at" = CURRENT_TIMESTAMP
-        WHERE "scope_key" = ${scopeKey} AND "last_seq" = ${chainSeq}
+      const sealed = await tx.$queryRaw<Array<{ updated: number }>>`
+        SELECT "audit_seal_chain_seq"(
+          ${scopeKey}, ${chainSeq}, ${eventHash}
+        ) AS "updated"
       `;
-      if (advanced !== 1) {
+      if (Number(sealed[0]?.updated ?? 0) !== 1) {
         throw new Error('audit chain head moved during the write');
       }
     });
