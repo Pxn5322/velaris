@@ -81,6 +81,17 @@ describe('D-97 audit purge probe', () => {
     expect(text).toMatch(/purgeRecord\(\s*twice\.scopeKey,/);
   });
 
+  it('counts each dropped partition before the purge and compares the record', () => {
+    const text = script();
+
+    // The probe measures the sealed rows itself, from the partition table, so a
+    // ledger row has to agree with the data and not only with the movement.
+    expect(text).toMatch(/async function countSealed\(/);
+    expect(text).toMatch(/count\(\*\)::bigint/);
+    expect(text).toMatch(/recorded counts match the measured rows/);
+    expect(text).toMatch(/recorded total matches the measured rows/);
+  });
+
   it('checks the ledger row, the head and the walk', () => {
     const text = script();
 

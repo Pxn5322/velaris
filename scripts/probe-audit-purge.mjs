@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Audit purge probe (T6.10; D-90, D-95, D-97, D-98).
+ * Audit purge probe (T6.10; D-90, D-95, D-97, D-98, D-99).
  *
  * `audit_purge_expired_partitions` refuses while the retention period is
  * unapproved, so no approved purge has ever run in this project, and the probe
@@ -15,18 +15,22 @@
  *   3. seeds two synthetic scopes with sealed chains: one whole inside the newer
  *      partition, one split across both, and both with rows in the current
  *      month that retention keeps;
- *   4. calls `audit_purge_expired_partitions(now())`, which drops the two older
+ *   4. counts the sealed rows of each partition it is about to lose, per scope,
+ *      by reading that partition's rows;
+ *   5. calls `audit_purge_expired_partitions(now())`, which drops the two older
  *      partitions, counts each partition's sealed rows per scope, writes one
  *      ledger row per scope and moves the floor;
- *   5. reads the ledger row, the head and the walk of each scope back through
- *      the same store the scheduled job uses;
- *   6. calls `audit_purge_expired_partitions` again with a clock months ahead,
- *      so the partition that starts at the old cutoff now ends before the new
- *      one, and the scope that still holds rows there is purged a second time;
- *   7. reads that second ledger row, the head and the walk again, and the
- *      first ledger row of the same scope, to prove the second record was
- *      appended beside the first and not written over it;
- *   8. throws, so the transaction rolls back.
+ *   6. reads the ledger row, the head and the walk of each scope back through
+ *      the same store the scheduled job uses, and compares the counts the record
+ *      names with the counts step 4 measured;
+ *   7. counts the partition that starts at the cutoff month, then calls
+ *      `audit_purge_expired_partitions` again with a clock months ahead, so that
+ *      partition ends before the new cutoff, and the scope that still holds rows
+ *      there is purged a second time;
+ *   8. reads that second ledger row, the head and the walk again, compares its
+ *      counts with the measured ones, and reads the first ledger row of the same
+ *      scope to prove the second record was appended beside the first;
+ *   9. throws, so the transaction rolls back.
  *
  * The scope in two partitions is the part a single-partition probe cannot see.
  * The function visits both partitions for that scope, and the highest floor wins
@@ -37,8 +41,14 @@
  * The scope purged twice is the part one purge cannot see. The second call reads
  * a floor the first one already moved, so its ledger row starts from that floor
  * and not from 1, and the walk after it starts from the new floor while the rows
- * the first purge kept stay in place. A second purge that reset the floor, or
- * one that counted rows the first purge had already dropped, fails here.
+ * the first purge kept stay in place.
+ *
+ * The measured counts are the part neither purge can check by itself. A ledger
+ * row whose counts add up to the floor movement can still name the wrong
+ * partitions or split the rows wrongly between them, because the movement alone
+ * does not say which partition held what. The probe counts each partition before
+ * the drop and fails a record whose per-partition counts, or whose total, do not
+ * match those rows.
  *
  * Usage:
  *   npm run audit:purge-probe
@@ -207,6 +217,21 @@ async function seedScope(tx, scope, months) {
   return { scopeKey, lastHash: last.eventHash, lastSeq: last.seq };
 }
 
+/**
+ * Counts the sealed rows one partition holds, per scope. This reads the rows in
+ * the partition, so the numbers it returns do not come from the probe's own seed
+ * list or from the floor a purge moves (D-99).
+ */
+async function countSealed(tx, partition) {
+  const rows = await tx.$queryRawUnsafe(
+    `SELECT "scope_key" AS "scopeKey", count(*)::bigint AS "sealed"
+     FROM "${partition}"
+     WHERE "chain_seq" IS NOT NULL
+     GROUP BY "scope_key"`,
+  );
+  return Object.fromEntries(rows.map((row) => [row.scopeKey, row.sealed]));
+}
+
 async function main() {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
@@ -311,6 +336,13 @@ async function main() {
             report: await verifyScope(store, entry.scopeKey),
           });
 
+          // Measured before the drop: the record the purge writes must name
+          // these numbers, per partition and in total.
+          const measuredFirst = {};
+          for (const name of firstDropped) {
+            measuredFirst[name] = await countSealed(tx, name);
+          }
+
           const firstReturned = await tx.$queryRawUnsafe(
             `SELECT "dropped_partition"::text AS name
              FROM "audit_purge_expired_partitions"(now())`,
@@ -320,6 +352,9 @@ async function main() {
             first.push(await read(entry, entry.scope.first.floor));
           }
 
+          const measuredSecond = {
+            [nameOf.mid]: await countSealed(tx, nameOf.mid),
+          };
           const secondReturned = await tx.$queryRawUnsafe(
             `SELECT "dropped_partition"::text AS name
              FROM "audit_purge_expired_partitions"($1::timestamptz)`,
@@ -338,6 +373,8 @@ async function main() {
           throw new Rollback({
             firstReturned: firstReturned.map((row) => row.name),
             secondReturned: secondReturned.map((row) => row.name),
+            measuredFirst,
+            measuredSecond,
             first,
             second,
             prior,
@@ -387,9 +424,10 @@ async function main() {
     /**
      * Checks one purge's record, head and walk for one scope. The walk counts
      * the rows it walks above the floor, so its total is the rows that purge
-     * kept, not the dropped rows the ledger row counts.
+     * kept, not the dropped rows the ledger row counts. `measured` holds the
+     * sealed rows each partition held for each scope before that purge ran.
      */
-    const checkScope = (round, entry, expected) => {
+    const checkScope = (round, entry, expected, measured) => {
       const { scope } = entry;
       const label = `${PROBE}: ${scope.label} (${round})`;
       const retained = scope.rows.filter(
@@ -398,11 +436,21 @@ async function main() {
       check(`${scope.label} ${round} ledger row exists`, entry.record !== null, true);
       if (entry.record === null) return;
 
-      const counted = Object.fromEntries(
+      const recordedCounts = Object.fromEntries(
         entry.record.droppedPartitions.map((name, index) => [
           name,
           entry.record.droppedSealedRows?.[index] ?? null,
         ]),
+      );
+      const measuredCounts = Object.fromEntries(
+        entry.record.droppedPartitions.map((name) => [
+          name,
+          measured[name]?.[entry.scopeKey] ?? 0n,
+        ]),
+      );
+      const measuredTotal = Object.values(measuredCounts).reduce(
+        (total, rows) => total + rows,
+        0n,
       );
       const expectedCounts = Object.fromEntries(
         Object.entries(expected.dropped).map(([month, rows]) => [
@@ -417,6 +465,11 @@ async function main() {
           .join(', ')}`,
       );
       console.log(
+        `${label} measured before the purge: ${Object.entries(measuredCounts)
+          .map(([name, rows]) => `${name}:${rows}`)
+          .join(', ')}`,
+      );
+      console.log(
         `${label} head: lastSeq=${entry.head?.lastSeq} floor=${entry.head?.floorSeq}`,
       );
       console.log(
@@ -427,7 +480,13 @@ async function main() {
       check(`${scope.label} ${round} floor`, entry.head?.floorSeq, expected.floor);
       check(`${scope.label} ${round} sealed rows`, entry.record.sealedRows, expected.sealed);
       check(`${scope.label} ${round} partitions`, entry.record.droppedPartitions, Object.keys(expected.dropped).map((month) => nameOf[month]));
-      check(`${scope.label} ${round} per-partition counts`, counted, expectedCounts);
+      check(`${scope.label} ${round} per-partition counts`, recordedCounts, expectedCounts);
+      // The recorded counts must be the rows each partition held, not only
+      // numbers that add up to the movement: a record that names the wrong
+      // partition or splits the rows wrongly still passes the floor check.
+      check(`${scope.label} ${round} measured counts match the expectation`, measuredCounts, expectedCounts);
+      check(`${scope.label} ${round} recorded counts match the measured rows`, recordedCounts, measuredCounts);
+      check(`${scope.label} ${round} recorded total matches the measured rows`, entry.record.sealedRows, measuredTotal);
       // GREATEST kept the highest floor of the dropped partitions, and the head
       // kept its last sequence and hash: retention removes old rows, not new ones.
       check(`${scope.label} ${round} last sequence`, entry.head?.lastSeq, entry.lastSeq);
@@ -438,9 +497,14 @@ async function main() {
     };
 
     for (const entry of evidence.first) {
-      checkScope('first purge', entry, entry.scope.first);
+      checkScope('first purge', entry, entry.scope.first, evidence.measuredFirst);
     }
-    checkScope('second purge', evidence.second, evidence.second.scope.second);
+    checkScope(
+      'second purge',
+      evidence.second,
+      evidence.second.scope.second,
+      evidence.measuredSecond,
+    );
 
     // The second ledger row is appended, not written over the first: the record
     // of the first purge still names its own floor, rows and partition.
@@ -486,7 +550,7 @@ async function main() {
       `${PROBE}: rolled back; ledger rows ${ledgerBefore}, no probe row, head or tenant left`,
     );
     console.log(
-      `${PROBE}: PASS - ${SCOPES.length} scope(s) verified on a real drop, ${twiceCount} purged twice over an advanced floor, ${SCOPES.length + twiceCount} ledger row(s) checked, nothing committed`,
+      `${PROBE}: PASS - ${SCOPES.length} scope(s) verified on a real drop, ${twiceCount} purged twice over an advanced floor, ${SCOPES.length + twiceCount} ledger row(s) checked against the measured rows, nothing committed`,
     );
   } finally {
     await prisma.$disconnect();
