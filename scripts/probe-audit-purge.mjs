@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Audit purge probe (T6.10; D-90, D-95, D-97).
+ * Audit purge probe (T6.10; D-90, D-95, D-97, D-98).
  *
  * `audit_purge_expired_partitions` refuses while the retention period is
  * unapproved, so no approved purge has ever run in this project, and the probe
@@ -10,22 +10,35 @@
  *
  * One transaction does all of it:
  *   1. approves the retention policy for the duration of the transaction only;
- *   2. creates two month partitions that end before the cutoff;
+ *   2. creates three month partitions: two that end before the cutoff, and one
+ *      that starts at the cutoff month and ends after it;
  *   3. seeds two synthetic scopes with sealed chains: one whole inside the newer
  *      partition, one split across both, and both with rows in the current
  *      month that retention keeps;
- *   4. calls `audit_purge_expired_partitions(now())`, which drops both
+ *   4. calls `audit_purge_expired_partitions(now())`, which drops the two older
  *      partitions, counts each partition's sealed rows per scope, writes one
  *      ledger row per scope and moves the floor;
  *   5. reads the ledger row, the head and the walk of each scope back through
  *      the same store the scheduled job uses;
- *   6. throws, so the transaction rolls back.
+ *   6. calls `audit_purge_expired_partitions` again with a clock months ahead,
+ *      so the partition that starts at the old cutoff now ends before the new
+ *      one, and the scope that still holds rows there is purged a second time;
+ *   7. reads that second ledger row, the head and the walk again, and the
+ *      first ledger row of the same scope, to prove the second record was
+ *      appended beside the first and not written over it;
+ *   8. throws, so the transaction rolls back.
  *
  * The scope in two partitions is the part a single-partition probe cannot see.
  * The function visits both partitions for that scope, and the highest floor wins
  * (GREATEST) while the second partition name, its count and its rows are
  * appended to the first. The head floor must therefore be the highest sequence
  * of the two partitions plus one, and the recorded counts must add up to it.
+ *
+ * The scope purged twice is the part one purge cannot see. The second call reads
+ * a floor the first one already moved, so its ledger row starts from that floor
+ * and not from 1, and the walk after it starts from the new floor while the rows
+ * the first purge kept stay in place. A second purge that reset the floor, or
+ * one that counted rows the first purge had already dropped, fails here.
  *
  * Usage:
  *   npm run audit:purge-probe
@@ -80,21 +93,26 @@ function isoDay(date) {
 
 /**
  * The scopes the probe seeds. `rows` names the month each sequence was written
- * in, so `old1` and `old2` are the partitions the purge drops.
+ * in, so `old1` and `old2` are the partitions the first purge drops and `mid`
+ * is the partition the second purge drops. `first` and `second` are the
+ * expectations of the two purges; a scope without `second` is dropped once.
  */
 const SCOPES = [
   {
-    label: 'single partition',
+    label: 'purged twice',
     tenantId: '00000000-0000-4000-8000-000000000e21',
     rows: [
       { seq: 1n, month: 'old1' },
       { seq: 2n, month: 'old1' },
       { seq: 3n, month: 'old1' },
-      { seq: 4n, month: 'kept' },
-      { seq: 5n, month: 'kept' },
+      { seq: 4n, month: 'mid' },
+      { seq: 5n, month: 'mid' },
       { seq: 6n, month: 'kept' },
+      { seq: 7n, month: 'kept' },
+      { seq: 8n, month: 'kept' },
     ],
-    expected: { priorFloorSeq: 1n, floor: 4n, sealed: 3n, dropped: { old1: 3n } },
+    first: { priorFloorSeq: 1n, floor: 4n, sealed: 3n, dropped: { old1: 3n } },
+    second: { priorFloorSeq: 4n, floor: 6n, sealed: 2n, dropped: { mid: 2n } },
   },
   {
     label: 'two partitions',
@@ -109,7 +127,7 @@ const SCOPES = [
       { seq: 7n, month: 'kept' },
       { seq: 8n, month: 'kept' },
     ],
-    expected: {
+    first: {
       priorFloorSeq: 1n,
       floor: 6n,
       sealed: 5n,
@@ -235,11 +253,20 @@ async function main() {
     const months = {
       old2: addMonths(monthStart(cutoff), -2),
       old1: addMonths(monthStart(cutoff), -1),
+      mid: monthStart(cutoff),
       kept: monthStart(now),
     };
-    // Oldest first: this order creates the partitions and names them.
-    const droppedMonths = [months.old2, months.old1];
-    const dropped = droppedMonths.map(partitionName);
+    // Oldest first: this order creates the partitions and names them. The
+    // partition that starts at the cutoff month is created too, but its end is
+    // after the cutoff, so only the second purge drops it.
+    const partitions = [months.old2, months.old1, months.mid];
+    const names = partitions.map(partitionName);
+    const nameOf = { old2: names[0], old1: names[1], mid: names[2] };
+    const firstDropped = [nameOf.old2, nameOf.old1];
+    // The second purge reads a clock three months ahead: its cutoff is past the
+    // end of the cutoff month, and still years below the current month's
+    // partition, so no row that retention keeps leaves.
+    const laterNow = addMonths(monthStart(now), 3);
     const ledgerBefore = await prisma.auditPurgeLedger.count();
 
     console.log(
@@ -256,7 +283,7 @@ async function main() {
              SET "approved_by" = '${PROBE}', "approved_at" = now()
              WHERE "id" = 'platform'`,
           );
-          for (const month of droppedMonths) {
+          for (const month of partitions) {
             const end = addMonths(month, 1);
             await tx.$executeRawUnsafe(
               `CREATE TABLE "${partitionName(month)}"
@@ -264,40 +291,57 @@ async function main() {
                FOR VALUES FROM ('${isoDay(month)}') TO ('${isoDay(end)}')`,
             );
           }
-          console.log(`${PROBE}: created ${dropped.join(', ')}`);
+          console.log(`${PROBE}: created ${names.join(', ')}`);
 
           const seeded = [];
           for (const scope of SCOPES) {
             seeded.push({ scope, ...(await seedScope(tx, scope, months)) });
           }
 
-          const returned = await tx.$queryRawUnsafe(
+          const store = auditChainStore(tx);
+          // The ledger row for the floor the head carries, the head and the
+          // walk: the same three reads the scheduled job makes.
+          const read = async (entry, floor) => ({
+            scope: entry.scope,
+            scopeKey: entry.scopeKey,
+            lastHash: entry.lastHash,
+            lastSeq: entry.lastSeq,
+            record: await store.purgeRecord(entry.scopeKey, floor),
+            head: await store.chainHead(entry.scopeKey),
+            report: await verifyScope(store, entry.scopeKey),
+          });
+
+          const firstReturned = await tx.$queryRawUnsafe(
             `SELECT "dropped_partition"::text AS name
              FROM "audit_purge_expired_partitions"(now())`,
           );
-
-          const store = auditChainStore(tx);
-          const scopes = [];
-          for (const { scope, scopeKey, lastHash, lastSeq } of seeded) {
-            const record = await store.purgeRecord(
-              scopeKey,
-              scope.expected.floor,
-            );
-            const head = await store.chainHead(scopeKey);
-            const report = await verifyScope(store, scopeKey);
-            scopes.push({
-              label: scope.label,
-              scopeKey,
-              lastHash,
-              lastSeq,
-              record,
-              head,
-              report,
-            });
+          const first = [];
+          for (const entry of seeded) {
+            first.push(await read(entry, entry.scope.first.floor));
           }
+
+          const secondReturned = await tx.$queryRawUnsafe(
+            `SELECT "dropped_partition"::text AS name
+             FROM "audit_purge_expired_partitions"($1::timestamptz)`,
+            laterNow.toISOString(),
+          );
+          const twice = seeded.find((entry) => entry.scope.second);
+          const second = await read(twice, twice.scope.second.floor);
+          // The ledger is append-only, so the row of the first purge is still
+          // there beside the row the second purge wrote.
+          const prior = await store.purgeRecord(
+            twice.scopeKey,
+            twice.scope.first.floor,
+          );
+          const ledgerRows = await tx.auditPurgeLedger.count();
+
           throw new Rollback({
-            returned: returned.map((row) => row.name),
-            scopes,
+            firstReturned: firstReturned.map((row) => row.name),
+            secondReturned: secondReturned.map((row) => row.name),
+            first,
+            second,
+            prior,
+            ledgerRows,
           });
         },
         { timeout: 60000, maxWait: 10000 },
@@ -308,7 +352,7 @@ async function main() {
     }
 
     // The rollback is the safety property: nothing the probe wrote may remain.
-    for (const name of dropped) {
+    for (const name of names) {
       const present = await prisma.$queryRawUnsafe(
         `SELECT to_regclass('${name}')::text AS name`,
       );
@@ -324,22 +368,35 @@ async function main() {
       ledgerBefore,
     );
 
-    const nameOf = { old2: dropped[0], old1: dropped[1] };
+    // Every purge appends one row per scope whose floor it moves: the first
+    // purge for both scopes, the second one for the twice-purged scope only.
     check(
-      'dropped partitions returned by the purge',
-      evidence.returned.slice().sort(),
-      dropped.slice().sort(),
+      'partitions dropped by the first purge',
+      evidence.firstReturned.slice().sort(),
+      firstDropped.slice().sort(),
+    );
+    check('partitions dropped by the second purge', evidence.secondReturned, [
+      nameOf.mid,
+    ]);
+    check(
+      'ledger rows written in the transaction',
+      evidence.ledgerRows,
+      ledgerBefore + SCOPES.length + 1,
     );
 
-    for (const entry of evidence.scopes) {
-      const scope = SCOPES.find((entryScope) => entryScope.label === entry.label);
-      const expected = scope.expected;
-      // The walk counts the rows it walks above the floor, so its total is the
-      // retained rows, not the dropped ones the ledger row counts.
-      const retained = scope.rows.filter((row) => row.month === 'kept').length;
-      const label = `${PROBE}: ${entry.label}`;
-      check(`${entry.label} ledger row exists`, entry.record !== null, true);
-      if (entry.record === null) continue;
+    /**
+     * Checks one purge's record, head and walk for one scope. The walk counts
+     * the rows it walks above the floor, so its total is the rows that purge
+     * kept, not the dropped rows the ledger row counts.
+     */
+    const checkScope = (round, entry, expected) => {
+      const { scope } = entry;
+      const label = `${PROBE}: ${scope.label} (${round})`;
+      const retained = scope.rows.filter(
+        (row) => row.seq >= expected.floor,
+      ).length;
+      check(`${scope.label} ${round} ledger row exists`, entry.record !== null, true);
+      if (entry.record === null) return;
 
       const counted = Object.fromEntries(
         entry.record.droppedPartitions.map((name, index) => [
@@ -366,17 +423,33 @@ async function main() {
         `${label} walk: ok=${entry.report.ok} problem=${entry.report.problem} floor=${entry.report.floor} sealed=${entry.report.sealed}`,
       );
 
-      check(`${entry.label} prior floor`, entry.record.priorFloorSeq, expected.priorFloorSeq);
-      check(`${entry.label} floor`, entry.head?.floorSeq, expected.floor);
-      check(`${entry.label} sealed rows`, entry.record.sealedRows, expected.sealed);
-      check(`${entry.label} per-partition counts`, counted, expectedCounts);
-      // GREATEST kept the highest floor of the two partitions, and the head kept
-      // its last sequence and hash: retention removes old rows, not new ones.
-      check(`${entry.label} last sequence`, entry.head?.lastSeq, entry.lastSeq);
-      check(`${entry.label} last hash`, entry.head?.lastHash, entry.lastHash);
-      check(`${entry.label} walk ok`, entry.report.ok, true);
-      check(`${entry.label} walk floor`, entry.report.floor, expected.floor);
-      check(`${entry.label} walk sealed`, entry.report.sealed, retained);
+      check(`${scope.label} ${round} prior floor`, entry.record.priorFloorSeq, expected.priorFloorSeq);
+      check(`${scope.label} ${round} floor`, entry.head?.floorSeq, expected.floor);
+      check(`${scope.label} ${round} sealed rows`, entry.record.sealedRows, expected.sealed);
+      check(`${scope.label} ${round} partitions`, entry.record.droppedPartitions, Object.keys(expected.dropped).map((month) => nameOf[month]));
+      check(`${scope.label} ${round} per-partition counts`, counted, expectedCounts);
+      // GREATEST kept the highest floor of the dropped partitions, and the head
+      // kept its last sequence and hash: retention removes old rows, not new ones.
+      check(`${scope.label} ${round} last sequence`, entry.head?.lastSeq, entry.lastSeq);
+      check(`${scope.label} ${round} last hash`, entry.head?.lastHash, entry.lastHash);
+      check(`${scope.label} ${round} walk ok`, entry.report.ok, true);
+      check(`${scope.label} ${round} walk floor`, entry.report.floor, expected.floor);
+      check(`${scope.label} ${round} walk sealed`, entry.report.sealed, retained);
+    };
+
+    for (const entry of evidence.first) {
+      checkScope('first purge', entry, entry.scope.first);
+    }
+    checkScope('second purge', evidence.second, evidence.second.scope.second);
+
+    // The second ledger row is appended, not written over the first: the record
+    // of the first purge still names its own floor, rows and partition.
+    const twice = SCOPES.find((scope) => scope.second);
+    check('first record of the twice-purged scope still exists', evidence.prior !== null, true);
+    if (evidence.prior !== null) {
+      check('first record prior floor', evidence.prior.priorFloorSeq, twice.first.priorFloorSeq);
+      check('first record sealed rows', evidence.prior.sealedRows, twice.first.sealed);
+      check('first record partitions', evidence.prior.droppedPartitions, [nameOf.old1]);
     }
 
     for (const scope of SCOPES) {
@@ -408,11 +481,12 @@ async function main() {
       process.exitCode = 1;
       return;
     }
+    const twiceCount = SCOPES.filter((scope) => scope.second).length;
     console.log(
       `${PROBE}: rolled back; ledger rows ${ledgerBefore}, no probe row, head or tenant left`,
     );
     console.log(
-      `${PROBE}: PASS - ${SCOPES.length} scope(s) verified on a real drop, ${SCOPES.length} ledger row(s) checked, nothing committed`,
+      `${PROBE}: PASS - ${SCOPES.length} scope(s) verified on a real drop, ${twiceCount} purged twice over an advanced floor, ${SCOPES.length + twiceCount} ledger row(s) checked, nothing committed`,
     );
   } finally {
     await prisma.$disconnect();

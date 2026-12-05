@@ -1,5 +1,5 @@
 /**
- * The runnable audit purge probe (T6.10; D-90, D-95, D-97).
+ * The runnable audit purge probe (T6.10; D-90, D-95, D-97, D-98).
  *
  * The purge function's per-partition counts were first proven by a throwaway
  * script. A throwaway proof cannot be rerun, so the probe is a committed script:
@@ -8,7 +8,8 @@
  * row it writes and the walk that reads it, and rolls everything back.
  *
  * These tests read the committed script, so a probe that commits its rows,
- * skips the purge function or drops the two-partition case fails here.
+ * skips the purge function, drops the two-partition case or purges only once
+ * fails here.
  */
 
 import { readFileSync } from 'node:fs';
@@ -62,6 +63,22 @@ describe('D-97 audit purge probe', () => {
     expect(text).toMatch(/sealed: 5n/);
     // GREATEST keeps the higher floor when a scope sits in both partitions.
     expect(text).toMatch(/GREATEST|highest floor/);
+  });
+
+  it('purges one scope twice, the second time over its advanced floor', () => {
+    const text = script();
+
+    // The second call passes its own clock, far enough ahead that the partition
+    // starting at the old cutoff now ends before the new one.
+    expect(text).toMatch(/audit_purge_expired_partitions"\(\$1::timestamptz\)/);
+    expect(text).toMatch(/laterNow/);
+    // The twice-purged scope starts from the floor the first purge left, not
+    // from its original one, and only the rows of that newer partition leave.
+    expect(text).toMatch(/priorFloorSeq: 4n/);
+    expect(text).toMatch(/sealed: 2n/);
+    // The earlier ledger row stays readable, so the second record appended to
+    // the ledger instead of replacing the first.
+    expect(text).toMatch(/purgeRecord\(\s*twice\.scopeKey,/);
   });
 
   it('checks the ledger row, the head and the walk', () => {
