@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Least-privilege audit role probe (T6.10; D-60, D-103).
+ * Least-privilege audit role probe (T6.10; D-60, D-104).
  *
  * D-102 showed the API's credential could not change the audit tables, but only
  * because the triggers refused the write: the credential was the owner and held
@@ -14,10 +14,12 @@
  * `audit_chains` and `audit_purge_ledger`, and that the append path itself still
  * works: the two security-definer head functions, the event insert and the
  * verification walk all succeed inside one transaction that is then rolled back.
+ * It also reads `pg_policies`: every table with row security names a policy for
+ * the role, and each audit table's policy commands match its grants.
  *
- * The role carries BYPASSRLS because Supabase enables RLS on every public table
- * and this project has no policies; the probe reports the attribute but the
- * privilege matrix and the refusals are what it proves.
+ * The role carries no RLS bypass: migration 0033 writes one policy per table
+ * (D-104), so the probe reads the policies and the append path proves they
+ * allow the writes the grants permit.
  *
  * Usage:
  *   npm run audit:app-role-probe
@@ -133,9 +135,8 @@ async function main() {
     check('role name', role.role, ROLE);
     check('superuser', role.superuser, false);
     check('createrole', role.createrole, false);
-    // Supabase enables RLS on every table and the project has no policies; the
-    // owner bypassed it, so the role must too. The grants are the boundary.
-    check('bypassrls', role.bypassrls, true);
+    // Migration 0033 replaced the bypass with explicit row policies (D-104).
+    check('bypassrls', role.bypassrls, false);
 
     const owners = await prisma.$queryRawUnsafe(
       `SELECT tablename, tableowner
@@ -170,6 +171,101 @@ async function main() {
         `${PROBE}: ${table.name} select=${granted.SELECT} insert=${granted.INSERT} update=${granted.UPDATE} delete=${granted.DELETE} truncate=${granted.TRUNCATE} trigger=${granted.TRIGGER}`,
       );
     }
+
+    // Ordinary reads: with the bypass gone, every one of these depends on the
+    // permissive policy the migration wrote for the table.
+    const ORDINARY = [
+      'tenants',
+      'users',
+      'tickets',
+      'conversations',
+      'audit_events',
+    ];
+    const counts = {};
+    for (const table of ORDINARY) {
+      const [row] = await prisma.$queryRawUnsafe(
+        `SELECT count(*)::int AS "rows" FROM "${table}"`,
+      );
+      counts[table] = row.rows;
+      check(`${table} read`, Number.isInteger(row.rows), true);
+    }
+    console.log(
+      `${PROBE}: ordinary reads ${ORDINARY.map((table) => `${table}=${counts[table]}`).join(', ')}`,
+    );
+
+    // One policy per table, chosen to match the grants (D-104).
+    const AUDIT_POLICY_COMMANDS = {
+      audit_events: ['INSERT', 'SELECT'],
+      audit_chains: ['SELECT'],
+      audit_purge_ledger: ['SELECT'],
+      audit_legal_holds: ['SELECT'],
+      audit_retention_policy: ['SELECT'],
+    };
+    const policies = await prisma.$queryRawUnsafe(
+      `SELECT tablename, policyname, cmd
+       FROM pg_policies
+       WHERE schemaname = 'public' AND 'velaris_app' = ANY(roles)`,
+    );
+    const commands = new Map();
+    const names = new Map();
+    for (const row of policies) {
+      const held = commands.get(row.tablename) ?? [];
+      held.push(row.cmd);
+      commands.set(row.tablename, held);
+      const named = names.get(row.tablename) ?? [];
+      named.push(row.policyname);
+      names.set(row.tablename, named);
+    }
+    for (const [table, expected] of Object.entries(AUDIT_POLICY_COMMANDS)) {
+      check(
+        `${table} policies`,
+        (commands.get(table) ?? []).slice().sort().join(','),
+        expected.slice().sort().join(','),
+      );
+      const expectedNames = expected.map((command) =>
+        command === 'INSERT' ? 'velaris_app_insert' : 'velaris_app_select',
+      );
+      check(
+        `${table} policy names`,
+        (names.get(table) ?? []).slice().sort().join(','),
+        expectedNames.sort().join(','),
+      );
+    }
+    const roots = await prisma.$queryRawUnsafe(
+      `SELECT c.relname AS "name"
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'public'
+         AND c.relkind IN ('r', 'p')
+         AND c.relrowsecurity
+         AND NOT c.relispartition
+       ORDER BY c.relname`,
+    );
+    const special = new Set([
+      ...Object.keys(AUDIT_POLICY_COMMANDS),
+      '_prisma_migrations',
+    ]);
+    for (const row of roots) {
+      if (special.has(row.name)) continue;
+      check(
+        `${row.name} policy`,
+        (commands.get(row.name) ?? []).join(','),
+        'ALL',
+      );
+      check(
+        `${row.name} policy name`,
+        (names.get(row.name) ?? []).join(','),
+        'velaris_app_access',
+      );
+    }
+    check(
+      'migration history policy',
+      commands.has('_prisma_migrations'),
+      false,
+    );
+    console.log(
+      `${PROBE}: policies on ${roots.length} root table(s); audit tables keep ${Object.keys(AUDIT_POLICY_COMMANDS).length} command-specific policies`,
+    );
 
     for (const table of TABLES) {
       for (const privilege of table.refused) {
@@ -323,7 +419,7 @@ async function main() {
       return;
     }
     console.log(
-      `${PROBE}: PASS - ${ROLE} is not a superuser or table owner, ${TABLES.length} audit table(s) grant only insert and select, ${TABLES.reduce((total, table) => total + table.refused.length, 0)} write attempt(s) refused with 42501, the append path sealed and walked, nothing committed`,
+      `${PROBE}: PASS - ${ROLE} is not a superuser, table owner or RLS bypass, ${TABLES.length} audit table(s) grant only insert and select with matching policies, ${TABLES.reduce((total, table) => total + table.refused.length, 0)} write attempt(s) refused with 42501, the append path sealed and walked, nothing committed`,
     );
   } finally {
     await prisma.$disconnect();
