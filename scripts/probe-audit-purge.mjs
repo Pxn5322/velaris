@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Audit purge probe (T6.10; D-90, D-95, D-97, D-98, D-99).
+ * Audit purge probe (T6.10; D-90, D-95, D-97, D-98, D-99, D-100).
  *
  * `audit_purge_expired_partitions` refuses while the retention period is
  * unapproved, so no approved purge has ever run in this project, and the probe
@@ -30,7 +30,9 @@
  *   8. reads that second ledger row, the head and the walk again, compares its
  *      counts with the measured ones, and reads the first ledger row of the same
  *      scope to prove the second record was appended beside the first;
- *   9. throws, so the transaction rolls back.
+ *   9. rotates the counts of a real record over the rows it measured and
+ *      confirms the comparison reports every partition that disagrees;
+ *  10. throws, so the transaction rolls back.
  *
  * The scope in two partitions is the part a single-partition probe cannot see.
  * The function visits both partitions for that scope, and the highest floor wins
@@ -49,6 +51,12 @@
  * does not say which partition held what. The probe counts each partition before
  * the drop and fails a record whose per-partition counts, or whose total, do not
  * match those rows.
+ *
+ * The negative control is the part the measured counts cannot check by itself.
+ * A comparison that never reports anything would pass every run above. Step 9
+ * takes the record of the two-partition scope, swaps its two counts so the total
+ * still matches, and requires the same comparison to report both partitions. The
+ * probe prints what the control reported and fails when it reports nothing.
  *
  * Usage:
  *   npm run audit:purge-probe
@@ -70,6 +78,7 @@ import {
 } from '../apps/api/src/domains/audit/audit-chain.ts';
 import { auditChainStore } from '../apps/api/src/domains/audit/audit-chain-store.ts';
 import {
+  partitionCountProblems,
   probeValueText,
   sameValue,
 } from '../apps/api/src/common/audit-probe-check.ts';
@@ -99,6 +108,11 @@ function partitionName(date) {
 
 function isoDay(date) {
   return date.toISOString().slice(0, 10);
+}
+
+/** The sum of the sealed rows a set of partitions holds. */
+function sumRows(counts) {
+  return Object.values(counts).reduce((total, rows) => total + rows, 0n);
 }
 
 /**
@@ -368,6 +382,39 @@ async function main() {
             twice.scopeKey,
             twice.scope.first.floor,
           );
+
+          // Negative control (D-100): rotate the counts of a real record over
+          // the rows it measured. The total still matches, so only the
+          // per-partition comparison can report this, and it must.
+          const control = first.find(
+            (entry) => entry.scope.label === 'two partitions',
+          );
+          if (control.record === null) {
+            throw new Error('the negative control has no ledger row to rotate');
+          }
+          const controlNames = control.record.droppedPartitions;
+          const controlMeasured = Object.fromEntries(
+            controlNames.map((name) => [
+              name,
+              measuredFirst[name]?.[control.scopeKey] ?? 0n,
+            ]),
+          );
+          const controlRecorded = Object.fromEntries(
+            controlNames.map((name, index) => [
+              name,
+              controlMeasured[controlNames[(index + 1) % controlNames.length]],
+            ]),
+          );
+          const controlProblems = partitionCountProblems(
+            controlRecorded,
+            controlMeasured,
+          );
+          const controlEvidence = {
+            problems: controlProblems,
+            partitions: controlNames.length,
+            totalMatched:
+              sumRows(controlRecorded) === sumRows(controlMeasured),
+          };
           const ledgerRows = await tx.auditPurgeLedger.count();
 
           throw new Rollback({
@@ -378,6 +425,7 @@ async function main() {
             first,
             second,
             prior,
+            control: controlEvidence,
             ledgerRows,
           });
         },
@@ -448,10 +496,7 @@ async function main() {
           measured[name]?.[entry.scopeKey] ?? 0n,
         ]),
       );
-      const measuredTotal = Object.values(measuredCounts).reduce(
-        (total, rows) => total + rows,
-        0n,
-      );
+      const measuredTotal = sumRows(measuredCounts);
       const expectedCounts = Object.fromEntries(
         Object.entries(expected.dropped).map(([month, rows]) => [
           nameOf[month],
@@ -485,7 +530,14 @@ async function main() {
       // numbers that add up to the movement: a record that names the wrong
       // partition or splits the rows wrongly still passes the floor check.
       check(`${scope.label} ${round} measured counts match the expectation`, measuredCounts, expectedCounts);
-      check(`${scope.label} ${round} recorded counts match the measured rows`, recordedCounts, measuredCounts);
+      for (const problem of partitionCountProblems(
+        recordedCounts,
+        measuredCounts,
+      )) {
+        failures.push(
+          `${scope.label} ${round} recorded counts match the measured rows: ${problem}`,
+        );
+      }
       check(`${scope.label} ${round} recorded total matches the measured rows`, entry.record.sealedRows, measuredTotal);
       // GREATEST kept the highest floor of the dropped partitions, and the head
       // kept its last sequence and hash: retention removes old rows, not new ones.
@@ -514,6 +566,23 @@ async function main() {
       check('first record prior floor', evidence.prior.priorFloorSeq, twice.first.priorFloorSeq);
       check('first record sealed rows', evidence.prior.sealedRows, twice.first.sealed);
       check('first record partitions', evidence.prior.droppedPartitions, [nameOf.old1]);
+    }
+
+    // The negative control must fail the way the live checks would: the rotated
+    // record keeps its total, so the movement check cannot see it, and every
+    // partition whose count changed has to be named.
+    check(
+      'negative control keeps the recorded total',
+      evidence.control.totalMatched,
+      true,
+    );
+    check(
+      'negative control reports every disagreeing partition',
+      evidence.control.problems.length,
+      evidence.control.partitions,
+    );
+    for (const problem of evidence.control.problems) {
+      console.log(`${PROBE}: negative control reported ${problem}`);
     }
 
     for (const scope of SCOPES) {
@@ -547,10 +616,13 @@ async function main() {
     }
     const twiceCount = SCOPES.filter((scope) => scope.second).length;
     console.log(
+      `${PROBE}: negative control reported ${evidence.control.problems.length} disagreeing partition(s) on a record whose total still matched`,
+    );
+    console.log(
       `${PROBE}: rolled back; ledger rows ${ledgerBefore}, no probe row, head or tenant left`,
     );
     console.log(
-      `${PROBE}: PASS - ${SCOPES.length} scope(s) verified on a real drop, ${twiceCount} purged twice over an advanced floor, ${SCOPES.length + twiceCount} ledger row(s) checked against the measured rows, nothing committed`,
+      `${PROBE}: PASS - ${SCOPES.length} scope(s) verified on a real drop, ${twiceCount} purged twice over an advanced floor, ${SCOPES.length + twiceCount} ledger row(s) checked against the measured rows, 1 negative control reported, nothing committed`,
     );
   } finally {
     await prisma.$disconnect();

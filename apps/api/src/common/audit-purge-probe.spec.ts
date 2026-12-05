@@ -13,7 +13,7 @@
  */
 
 import { readFileSync } from 'node:fs';
-import { sameValue } from './audit-probe-check.js';
+import { partitionCountProblems, sameValue } from './audit-probe-check.js';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
@@ -90,6 +90,36 @@ describe('D-97 audit purge probe', () => {
     expect(text).toMatch(/count\(\*\)::bigint/);
     expect(text).toMatch(/recorded counts match the measured rows/);
     expect(text).toMatch(/recorded total matches the measured rows/);
+  });
+
+  it('reports a record whose counts disagree with the measured rows', () => {
+    // The probe's negative control runs this rule, so a record that swaps two
+    // counts while keeping the total must be reported, partition by partition.
+    const measured = {
+      audit_events_2019_10: 2n,
+      audit_events_2019_11: 3n,
+    };
+
+    expect(
+      partitionCountProblems(
+        { audit_events_2019_10: 2n, audit_events_2019_11: 3n },
+        measured,
+      ),
+    ).toEqual([]);
+    expect(
+      partitionCountProblems(
+        { audit_events_2019_10: 3n, audit_events_2019_11: 2n },
+        measured,
+      ),
+    ).toHaveLength(2);
+  });
+
+  it('runs a negative control whose record disagrees with the measured rows', () => {
+    const text = script();
+
+    expect(text).toMatch(/partitionCountProblems\(/);
+    expect(text).toMatch(/negative control/);
+    expect(text).toMatch(/negative control reported/);
   });
 
   it('checks the ledger row, the head and the walk', () => {
