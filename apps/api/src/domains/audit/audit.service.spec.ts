@@ -20,11 +20,13 @@ type MockPrisma = {
   auditEvent: { create: ReturnType<typeof vi.fn> };
   user: { findFirst: ReturnType<typeof vi.fn> };
   $queryRaw: ReturnType<typeof vi.fn>;
-  $executeRaw: ReturnType<typeof vi.fn>;
   $transaction: ReturnType<typeof vi.fn>;
 };
 
-function buildPrisma(): { prisma: MockPrisma; heads: Map<string, Head> } {
+function buildPrisma(sealSucceeds = true): {
+  prisma: MockPrisma;
+  heads: Map<string, Head>;
+} {
   const heads = new Map<string, Head>();
   const create = vi.fn().mockResolvedValue({});
   const prisma: MockPrisma = {
@@ -33,28 +35,28 @@ function buildPrisma(): { prisma: MockPrisma; heads: Map<string, Head> } {
     $queryRaw: vi.fn(
       async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const sql = strings.join('?');
-        if (/INSERT INTO "audit_chains"/.test(sql)) {
+        // The head moves only through the security-definer functions (D-103):
+        // the role has no INSERT or UPDATE grant on `audit_chains`.
+        if (/audit_reserve_chain_seq/.test(sql)) {
           const scope = String(values[0]);
           const current = heads.get(scope);
           const head: Head = current
             ? { lastSeq: current.lastSeq + 1n, lastHash: current.lastHash }
             : { lastSeq: 1n, lastHash: null };
           heads.set(scope, head);
-          return [{ last_seq: head.lastSeq, last_hash: head.lastHash }];
+          return [{ reserved_seq: head.lastSeq, reserved_hash: head.lastHash }];
+        }
+        if (/audit_seal_chain_seq/.test(sql)) {
+          const [scope, seq, eventHash] = values as [string, bigint, string];
+          const head = heads.get(scope);
+          const updated =
+            sealSucceeds && head && head.lastSeq === BigInt(seq) ? 1 : 0;
+          if (updated === 1 && head) {
+            heads.set(scope, { lastSeq: head.lastSeq, lastHash: eventHash });
+          }
+          return [{ updated }];
         }
         return [];
-      },
-    ),
-    $executeRaw: vi.fn(
-      async (strings: TemplateStringsArray, ...values: unknown[]) => {
-        const sql = strings.join('?');
-        if (/UPDATE "audit_chains"/.test(sql)) {
-          const [eventHash, scope, seq] = values as [string, string, bigint];
-          const head = heads.get(scope);
-          if (!head || head.lastSeq !== BigInt(seq)) return 0;
-          heads.set(scope, { lastSeq: head.lastSeq, lastHash: eventHash });
-        }
-        return 1;
       },
     ),
     $transaction: vi.fn(),
@@ -225,11 +227,25 @@ describe('AuditService', () => {
     ).toBeUndefined();
   });
 
+  it('asks the functions for the head and never touches the head table', async () => {
+    await service.record({
+      action: 'ticket.created',
+      resourceType: 'ticket',
+      tenantId: 'tenant-a',
+    });
+
+    const sql = prisma.$queryRaw.mock.calls
+      .map(([strings]) => (strings as TemplateStringsArray).join('?'))
+      .join('\n');
+    expect(sql).toMatch(/audit_reserve_chain_seq/);
+    expect(sql).toMatch(/audit_seal_chain_seq/);
+    expect(sql).not.toMatch(/INSERT INTO "audit_chains"/);
+    expect(sql).not.toMatch(/UPDATE "audit_chains"/);
+  });
+
   it('refuses the write when the chain head moved under it', async () => {
-    prisma.$executeRaw.mockImplementation(
-      async (strings: TemplateStringsArray) =>
-        /UPDATE "audit_chains"/.test(strings.join('?')) ? 0 : 1,
-    );
+    ({ prisma, heads } = buildPrisma(false));
+    service = new AuditService(prisma as unknown as PrismaService);
 
     await expect(
       service.record({ action: 'ticket.created', resourceType: 'ticket' }),

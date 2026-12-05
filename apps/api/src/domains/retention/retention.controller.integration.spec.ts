@@ -100,8 +100,18 @@ function prismaFake() {
       findUnique: vi.fn().mockResolvedValue(USER_ROW),
       findFirst: vi.fn().mockResolvedValue(null),
     },
-    // The audit writer seals each row into its scope chain (T6.10, D-60).
-    $queryRaw: vi.fn(async () => [{ last_seq: 1n, last_hash: null }]),
+    // The audit writer seals each row into its scope chain (T6.10, D-60,
+    // D-103): the head moves only through the security-definer functions.
+    $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+      const sql = strings.join('?');
+      if (/audit_reserve_chain_seq/.test(sql)) {
+        return [{ reserved_seq: 1n, reserved_hash: null }];
+      }
+      if (/audit_seal_chain_seq/.test(sql)) {
+        return [{ updated: 1 }];
+      }
+      return [];
+    }),
     $executeRaw: vi.fn(async () => 1),
     $transaction: vi.fn(),
   };

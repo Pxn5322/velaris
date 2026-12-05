@@ -11,6 +11,9 @@
  *   them, so a host or CI environment is never shadowed by a stray file.
  * - Two locations are honoured, in this order: `<repo>/.env` and
  *   `apps/api/.env`. The first file that defines a name wins.
+ * - The API's own database connection is APP_DATABASE_URL, the least-privilege
+ *   application role (D-103); DATABASE_URL is the fallback and the migration
+ *   credential.
  * - A missing file is not an error: CI and tests run without one.
  * - Secrets never enter the repository. `.env` and `.env.*` are ignored, and
  *   only placeholder names belong in `.env.example` (SECURITY.md section 7).
