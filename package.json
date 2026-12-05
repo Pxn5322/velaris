@@ -25,6 +25,7 @@
     "audit:partitions": "node --env-file-if-exists=.env scripts/ensure-audit-partitions.mjs",
     "audit:purge-probe": "node --env-file-if-exists=.env scripts/probe-audit-purge.mjs",
     "audit:app-role-probe": "node --env-file-if-exists=.env scripts/probe-audit-app-role.mjs",
+    "audit:identity-probe": "node --env-file-if-exists=.env scripts/probe-audit-identity.mjs",
     "inventory:check": "node scripts/check-route-inventory.mjs",
     "inventory:test": "node --test scripts/check-route-inventory.spec.mjs",
     "e2e": "npm run test:e2e --workspace apps/api",

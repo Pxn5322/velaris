@@ -132,10 +132,9 @@ export class AuditQueryService {
             actor?.email ||
             null,
           actorEmail: snapshot?.email ?? actor?.email ?? null,
-          actorRoles:
-            snapshot && snapshot.roles.length > 0
-              ? snapshot.roles
-              : (actor?.roles ?? []),
+          // An empty stored list is a fact (the actor held no role then), not a
+          // missing value, so it must not fall back to the live roles.
+          actorRoles: snapshot ? snapshot.roles : (actor?.roles ?? []),
           action: row.action,
           resourceType: row.resourceType,
           resourceId: row.resourceId,
