@@ -32,7 +32,14 @@
  *      scope to prove the second record was appended beside the first;
  *   9. rotates the counts of a real record over the rows it measured and
  *      confirms the comparison reports every partition that disagrees;
- *  10. throws, so the transaction rolls back.
+ *  10. checks that nothing it wrote survived, prints that result, then throws,
+ *      so the transaction rolls back.
+ *
+ * The rollback line comes before the failure lines on purpose. A failing run
+ * used to print only its failures, so the reader had to trust the sentence that
+ * said the transaction rolled back. The script now reads the database back and
+ * prints the rollback result before it prints any failure, so a failed run shows
+ * that it kept nothing as well as what it could not prove.
  *
  * The scope in two partitions is the part a single-partition probe cannot see.
  * The function visits both partitions for that scope, and the highest floor wins
@@ -452,6 +459,31 @@ async function main() {
       await prisma.auditPurgeLedger.count(),
       ledgerBefore,
     );
+    for (const scope of SCOPES) {
+      const scopeKey = `tenant:${scope.tenantId}`;
+      check(
+        `${scope.label} rows after rollback`,
+        await prisma.auditEvent.count({ where: { scopeKey } }),
+        0,
+      );
+      check(
+        `${scope.label} head after rollback`,
+        await prisma.auditChain.count({ where: { scopeKey } }),
+        0,
+      );
+      check(
+        `${scope.label} tenant after rollback`,
+        await prisma.tenant.count({ where: { id: scope.tenantId } }),
+        0,
+      );
+    }
+    // Every rollback check above runs before any failure line below, so a
+    // failing run shows that it kept nothing, not only what it could not prove.
+    if (failures.length === 0) {
+      console.log(
+        `${PROBE}: rolled back; ledger rows ${ledgerBefore}, no probe row, head or tenant left`,
+      );
+    }
 
     // Every purge appends one row per scope whose floor it moves: the first
     // purge for both scopes, the second one for the twice-purged scope only.
@@ -585,25 +617,6 @@ async function main() {
       console.log(`${PROBE}: negative control reported ${problem}`);
     }
 
-    for (const scope of SCOPES) {
-      const scopeKey = `tenant:${scope.tenantId}`;
-      check(
-        `${scope.label} rows after rollback`,
-        await prisma.auditEvent.count({ where: { scopeKey } }),
-        0,
-      );
-      check(
-        `${scope.label} head after rollback`,
-        await prisma.auditChain.count({ where: { scopeKey } }),
-        0,
-      );
-      check(
-        `${scope.label} tenant after rollback`,
-        await prisma.tenant.count({ where: { id: scope.tenantId } }),
-        0,
-      );
-    }
-
     if (failures.length > 0) {
       for (const failure of failures) {
         console.error(`${PROBE}: FAIL - ${failure}`);
@@ -617,9 +630,6 @@ async function main() {
     const twiceCount = SCOPES.filter((scope) => scope.second).length;
     console.log(
       `${PROBE}: negative control reported ${evidence.control.problems.length} disagreeing partition(s) on a record whose total still matched`,
-    );
-    console.log(
-      `${PROBE}: rolled back; ledger rows ${ledgerBefore}, no probe row, head or tenant left`,
     );
     console.log(
       `${PROBE}: PASS - ${SCOPES.length} scope(s) verified on a real drop, ${twiceCount} purged twice over an advanced floor, ${SCOPES.length + twiceCount} ledger row(s) checked against the measured rows, 1 negative control reported, nothing committed`,
