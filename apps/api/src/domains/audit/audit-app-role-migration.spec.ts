@@ -55,9 +55,11 @@ describe('D-103 least-privilege audit application role', () => {
     expect(sql).toMatch(/NOSUPERUSER/);
     expect(sql).toMatch(/NOCREATEDB/);
     expect(sql).toMatch(/NOCREATEROLE/);
-    // Supabase enables RLS on every public table and this project has no
-    // policies, so the role needs the attribute the owner had, not a grant.
-    expect(sql).toMatch(/ALTER ROLE "velaris_app" BYPASSRLS/);
+    // The RLS decision is migration 0033 (D-104); this contract is the role and
+    // its grants, which later migrations must keep.
+    expect(sql).toMatch(
+      /GRANT SELECT, INSERT ON TABLE "audit_events" TO "velaris_app"/,
+    );
     // Roles are cluster-wide: a second run must not fail on an existing role.
     expect(sql).toMatch(
       /IF NOT EXISTS \(SELECT 1 FROM pg_roles WHERE rolname = 'velaris_app'\)/,
