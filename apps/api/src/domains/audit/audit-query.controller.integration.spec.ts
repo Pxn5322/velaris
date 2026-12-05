@@ -47,6 +47,18 @@ const USER_ROW = {
   ],
 };
 
+const EVENT_B_ROW = {
+  id: 'event-b-1',
+  tenantId: 'tenant-b',
+  actorId: 'user-2',
+  action: 'ticket.created',
+  resourceType: 'ticket',
+  resourceId: 'ticket-b-1',
+  metadataJson: {},
+  requestId: 'req-b-1',
+  createdAt: new Date('2026-11-03T11:00:00.000Z'),
+};
+
 const EVENT_ROW = {
   id: 'event-1',
   tenantId: 'tenant-a',
@@ -169,6 +181,36 @@ describe('Audit and trace routes (integration)', () => {
 
     expect(res.status).toBe(400);
     expect(prisma.auditEvent.findMany).not.toHaveBeenCalled();
+  });
+
+  it('keeps each tenant read in its own chain (INV-06)', async () => {
+    role = 'R-tenant-admin';
+    prisma.auditEvent.findMany.mockImplementation(
+      async ({ where }: { where: { tenantId?: string } }) =>
+        where.tenantId === 'tenant-a' ? [EVENT_ROW] : [EVENT_B_ROW],
+    );
+
+    const own = await request(app.getHttpServer())
+      .get('/audit/events?tenantId=tenant-a&limit=10')
+      .set('Authorization', 'Bearer valid-token');
+
+    expect(own.status).toBe(200);
+    expect(own.body.items.map((row: { action: string }) => row.action)).toEqual(
+      ['ticket.updated'],
+    );
+    expect(prisma.auditEvent.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.auditEvent.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { tenantId: 'tenant-a' } }),
+    );
+
+    const foreign = await request(app.getHttpServer())
+      .get('/audit/events?tenantId=tenant-b&limit=10')
+      .set('Authorization', 'Bearer valid-token');
+
+    expect(foreign.status).toBe(403);
+    // The refused read never reached the query, so tenant B's row and chain
+    // stayed unread.
+    expect(prisma.auditEvent.findMany).toHaveBeenCalledTimes(1);
   });
 
   it('returns 403 for a guessed tenant outside the memberships', async () => {
