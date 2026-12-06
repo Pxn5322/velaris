@@ -190,6 +190,7 @@ The first deployment ran on 2026-11-10. The deployment rows, the hosted smoke, c
 - [x] Hosting target: Vercel for `apps/web` and Render for `apps/api`, both with TLS.
 - [x] Public web origin in `CORS_ORIGIN` and `APP_BASE_URL`; see section 6.3. The CORS preflight from the short alias returned 204.
 - [x] `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` and `SUPABASE_SERVICE_ROLE_KEY` entered in the Render dashboard for the single environment. Values are not in this repository.
+- [ ] Enter `APP_DATABASE_URL` in the Render dashboard (D-103). The hosted database already has the role and all 33 migrations; both audit probes passed against it on 2026-12-06. Until the variable exists, the API falls back to the owner credential.
 - [x] `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` and `NEXT_PUBLIC_API_URL` entered in the Vercel project for the web build.
 - [ ] Approval to spend on a paid hosting plan. The current deployment uses Vercel Hobby and a Render free instance.
 
@@ -355,6 +356,7 @@ The single environment runs on two providers. Section 6.1 records the smoke chec
 - Build command `npm ci --include=dev && npx prisma generate && npm run build:api`; start command `npm run start:prod --workspace apps/api`. The `--include=dev` flag is required because `NODE_ENV=production` makes `npm ci` omit `nest` and `prisma`, and the build then fails with `sh: 1: nest: not found`.
 - Health check path `/`; the API has no separate `/health` route.
 - Environment names: `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `NODE_ENV=production`, `CORS_ORIGIN` and `APP_BASE_URL`.
+- `APP_DATABASE_URL` is not set (2026-12-06), so the API uses the owner `DATABASE_URL`. Add it in Render -> `velaris-api` -> Environment with the session pooler `aws-0-ap-northeast-1.pooler.supabase.com:5432`, user `velaris_app.lygekvhwmhbonsdeiaot`, the role's password from the ignored `.env` `APP_DATABASE_URL`, `?sslmode=verify-full` and `sslrootcert=../../certs/supabase-root-2021.crt`. A saved variable redeploys the service.
 - `CORS_ORIGIN` lists the three Vercel aliases. `APP_BASE_URL` is the short alias.
 - Auto-deploy is on for branch `master`; a push to `master` creates a production deploy. There is no path build filter, so web and documentation commits rebuild the API too. Enabling the setting does not backfill the live build: use Manual Deploy once if `master` is ahead of the running API.
 
