@@ -62,9 +62,24 @@ function buildStore(actor: ActorRow | null) {
   };
 
   const user = {
-    findFirst: vi.fn(
-      async ({ where }: { where: { externalSubject: string } }) =>
-        live && live.externalSubject === where.externalSubject ? live : null,
+    findUnique: vi.fn(
+      async ({
+        where,
+      }: {
+        where: {
+          provider_externalSubject: {
+            provider: string;
+            externalSubject: string;
+          };
+        };
+      }) => {
+        const key = where.provider_externalSubject;
+        return live &&
+          key.provider === 'supabase' &&
+          live.externalSubject === key.externalSubject
+          ? live
+          : null;
+      },
     ),
     findMany: vi.fn(
       async ({ where }: { where: { externalSubject: { in: string[] } } }) =>

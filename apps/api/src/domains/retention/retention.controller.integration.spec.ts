@@ -52,6 +52,9 @@ const USER_ROW = {
       tenantId: 'tenant-a',
       userId: 'user-1',
       status: 'ACTIVE',
+      // The audit writer now resolves the actor by (provider, subject) for
+      // its snapshot, so this row answers that lookup too (D-106).
+      roles: [],
       tenant: {
         id: 'tenant-a',
         slug: 'acme',

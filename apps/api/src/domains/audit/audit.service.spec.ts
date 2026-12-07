@@ -18,7 +18,7 @@ type Head = { lastSeq: bigint; lastHash: string | null };
 
 type MockPrisma = {
   auditEvent: { create: ReturnType<typeof vi.fn> };
-  user: { findFirst: ReturnType<typeof vi.fn> };
+  user: { findUnique: ReturnType<typeof vi.fn> };
   $queryRaw: ReturnType<typeof vi.fn>;
   $transaction: ReturnType<typeof vi.fn>;
 };
@@ -31,7 +31,7 @@ function buildPrisma(sealSucceeds = true): {
   const create = vi.fn().mockResolvedValue({});
   const prisma: MockPrisma = {
     auditEvent: { create },
-    user: { findFirst: vi.fn().mockResolvedValue(null) },
+    user: { findUnique: vi.fn().mockResolvedValue(null) },
     $queryRaw: vi.fn(
       async (strings: TemplateStringsArray, ...values: unknown[]) => {
         const sql = strings.join('?');
@@ -169,7 +169,7 @@ describe('AuditService', () => {
   });
 
   it('stores the actor snapshot for the row tenant, so a later rename keeps the label', async () => {
-    prisma.user.findFirst.mockResolvedValue({
+    prisma.user.findUnique.mockResolvedValue({
       id: 'user-1',
       displayName: 'Ada Lovelace',
       emailNormalized: 'ada@acme.test',
@@ -197,8 +197,15 @@ describe('AuditService', () => {
       actorId: 'sub-123',
     });
 
-    expect(prisma.user.findFirst).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { externalSubject: 'sub-123' } }),
+    expect(prisma.user.findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          provider_externalSubject: {
+            provider: 'supabase',
+            externalSubject: 'sub-123',
+          },
+        },
+      }),
     );
     const data = prisma.auditEvent.create.mock.calls[0][0].data;
     expect(data.actorId).toBe('sub-123');
@@ -214,6 +221,75 @@ describe('AuditService', () => {
     });
   });
 
+  it('resolves the same user as the read when two providers share a subject', async () => {
+    // The read filters provider 'supabase' (audit-query.service.ts). A user row
+    // for another provider can carry the same subject, so the write must not
+    // take whichever row comes first: it resolves that same pair.
+    const rows = [
+      {
+        provider: 'github',
+        id: 'user-github',
+        externalSubject: 'shared-subject',
+        displayName: 'Wrong Person',
+        emailNormalized: 'wrong@example.test',
+        memberships: [],
+      },
+      {
+        provider: 'supabase',
+        id: 'user-supabase',
+        externalSubject: 'shared-subject',
+        displayName: 'Right Person',
+        emailNormalized: 'right@example.test',
+        memberships: [
+          {
+            id: 'membership-a',
+            tenantId: 'tenant-a',
+            roles: [{ role: { name: 'Support Agent' } }],
+          },
+        ],
+      },
+    ];
+    prisma.user.findUnique.mockImplementation(
+      async ({
+        where,
+      }: {
+        where: {
+          provider_externalSubject: {
+            provider: string;
+            externalSubject: string;
+          };
+        };
+      }) => {
+        const key = where.provider_externalSubject;
+        return (
+          rows.find(
+            (row) =>
+              row.provider === key.provider &&
+              row.externalSubject === key.externalSubject,
+          ) ?? null
+        );
+      },
+    );
+
+    await service.record({
+      action: 'ticket.updated',
+      resourceType: 'ticket',
+      tenantId: 'tenant-a',
+      actorId: 'shared-subject',
+    });
+
+    const data = prisma.auditEvent.create.mock.calls[0][0].data;
+    expect(data.actorSnapshot).toEqual({
+      version: 1,
+      userId: 'user-supabase',
+      displayName: 'Right Person',
+      email: 'right@example.test',
+      membershipId: 'membership-a',
+      tenantId: 'tenant-a',
+      roles: ['Support Agent'],
+    });
+  });
+
   it('reads no user when the row has no actor', async () => {
     await service.record({
       action: 'ticket.created',
@@ -221,7 +297,7 @@ describe('AuditService', () => {
       tenantId: 'tenant-a',
     });
 
-    expect(prisma.user.findFirst).not.toHaveBeenCalled();
+    expect(prisma.user.findUnique).not.toHaveBeenCalled();
     expect(
       prisma.auditEvent.create.mock.calls[0][0].data.actorSnapshot,
     ).toBeUndefined();
