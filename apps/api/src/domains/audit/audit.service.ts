@@ -143,8 +143,16 @@ export class AuditService {
     tenantId: string | undefined,
   ): Promise<AuditActorSnapshot | null> {
     if (!actorId) return null;
-    const user = await this.prisma.user.findFirst({
-      where: { externalSubject: actorId },
+    // The read resolves actors by (provider, externalSubject) too
+    // (audit-query.service.ts). A subject alone can name a row for another
+    // identity provider, and that row would snapshot the wrong person.
+    const user = await this.prisma.user.findUnique({
+      where: {
+        provider_externalSubject: {
+          provider: 'supabase',
+          externalSubject: actorId,
+        },
+      },
       select: {
         id: true,
         displayName: true,
