@@ -3,9 +3,12 @@
 import './env.js';
 import { NestFactory } from '@nestjs/core';
 import { AppModule, ObserveInstrument } from './app.module.js';
-import { configureApp } from './app.setup.js';
+import { assertStartupConfig, configureApp } from './app.setup.js';
 
 async function bootstrap() {
+  // Fail before the app is built: a configuration value that the request
+  // paths never touch (APP_BASE_URL) must not reach a running deployment.
+  assertStartupConfig();
   const app = await NestFactory.create(AppModule, {
     instrument: ObserveInstrument,
   });

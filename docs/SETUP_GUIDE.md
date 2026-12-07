@@ -87,7 +87,7 @@ Names below are proposed categories for the initial implementation. Add or remov
 | `OBJECT_STORAGE_BUCKET` | API/worker | no | environment config |
 | `OBJECT_STORAGE_ACCESS_KEY` | API/worker | yes | secret store |
 | `OBJECT_STORAGE_SECRET_KEY` | API/worker | yes | secret store |
-| `APP_BASE_URL` | web/API | no | environment config |
+| `APP_BASE_URL` | web/API; invitation and recovery links, so `src/app.setup.ts` refuses to boot when the value is not an absolute http(s) URL | no | environment config |
 | `LOG_LEVEL` | API/worker | no | environment config |
 | `E2E_LIVE_API_URL` | Playwright live registration journey (`npm run e2e:live`); when absent the spec skips, so the default suite stays offline | no | shell environment for the check; the single environment's API origin |
 | `E2E_LIVE_PASSWORD` | Password for the synthetic account the live registration journey creates (defaults to a documented test value) | yes | shell environment only; never commit a real password |
@@ -99,7 +99,7 @@ Names below are proposed categories for the initial implementation. Add or remov
 
 The deployed API uses the Supabase IPv4 session pooler because the direct database host has no IPv4 route. Use port 5432, username `postgres.<project-ref>` and `sslmode=verify-full`. Render runs `npm run start:prod --workspace apps/api` with `apps/api` as the working directory, so the deployed value is `sslrootcert=../../certs/supabase-root-2021.crt`. A command started at the repository root uses `sslrootcert=certs/supabase-root-2021.crt`. The committed certificate is the public Supabase Root 2021 CA. It is not a secret and expires on 2031-04-26. The pooler chain verifies fully with this root.
 
-Public browser variables must never contain server secrets. Validate required variables at startup and mention the missing variable name only, never its value. Verify: remove a required local variable and confirm startup fails with a clear safe error; exact test is **Not run**.
+Public browser variables must never contain server secrets. `APP_BASE_URL` is checked at startup by `assertStartupConfig` in `apps/api/src/app.setup.ts`: a value that is not an absolute `http` or `https` URL stops the boot before Nest starts, and the error names the variable and never repeats the value, because a mistaken paste can hold a credential. An unset or blank value is allowed and only omits `redirect_to`. Other variables are not checked at boot; a missing `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` answers 503 on the routes that need them. Verify: `apps/api/src/app.setup.spec.ts` refuses a pasted connection string, a host without a scheme and a non-http scheme, accepts an unset value, and a boot with a pasted connection string exited 1 before Nest started (2026-12-07).
 
 ## 5. Modules
 Each section remains a setup plan, not a verified instruction, until the provider and repository exist.
@@ -357,7 +357,7 @@ The single environment runs on two providers. Section 6.1 records the smoke chec
 - Health check path `/`; the API has no separate `/health` route.
 - Environment names: `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `NODE_ENV=production`, `CORS_ORIGIN` and `APP_BASE_URL`.
 - `APP_DATABASE_URL` is not set (2026-12-06), so the API uses the owner `DATABASE_URL`. Add it in Render -> `velaris-api` -> Environment with the session pooler `aws-0-ap-northeast-1.pooler.supabase.com:5432`, user `velaris_app.lygekvhwmhbonsdeiaot`, the role's password from the ignored `.env` `APP_DATABASE_URL`, `?sslmode=verify-full` and `sslrootcert=../../certs/supabase-root-2021.crt`. A saved variable redeploys the service.
-- `CORS_ORIGIN` lists the three Vercel aliases. `APP_BASE_URL` is the short alias.
+- `CORS_ORIGIN` lists the three Vercel aliases. `APP_BASE_URL` is the short alias. The API refuses to start when this value is not an absolute `http` or `https` URL; a saved value redeploys the service.
 - Auto-deploy is on for branch `master`; a push to `master` creates a production deploy. There is no path build filter, so web and documentation commits rebuild the API too. Enabling the setting does not backfill the live build: use Manual Deploy once if `master` is ahead of the running API.
 
 **Manual recreation or change**

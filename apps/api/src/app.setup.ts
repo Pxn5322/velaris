@@ -3,7 +3,8 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 /**
- * Shared HTTP application configuration (browser CORS).
+ * Shared HTTP application configuration (browser CORS) and the startup check
+ * of the deployment's own configuration.
  *
  * The portal in apps/web runs on its own origin and calls this API with a
  * Bearer header, so every request first sends a CORS preflight. Express
@@ -17,9 +18,50 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
  * CORS_ORIGIN (comma-separated) to the real web origin - documented in
  * docs/SETUP_GUIDE.md. Bearer headers are allowed; cookies are not used.
  *
- * main.ts and the e2e boot spec both call this function, so the tested
+ * main.ts and the e2e boot spec both call this module, so the tested
  * behavior is the production behavior.
  */
+
+/**
+ * Refuse to boot when the deployment's own configuration is unusable.
+ *
+ * APP_BASE_URL is optional: an unset value only omits the `redirect_to`
+ * parameter of an invitation. A value that is set must be an absolute
+ * `http` or `https` URL, because `SupabaseAdminService` appends
+ * `/auth/callback` to it. A pasted connection string still boots the API and
+ * only breaks the invitation and recovery links, which no request path
+ * notices (observed on 2026-12-07).
+ *
+ * The error names the variable and never repeats its value: a mistaken paste
+ * can contain a credential (SETUP_GUIDE.md section 4).
+ */
+export function assertStartupConfig(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): void {
+  const raw = env.APP_BASE_URL?.trim();
+  if (!raw) {
+    return;
+  }
+
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    parsed = undefined;
+  }
+
+  if (
+    !parsed ||
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+  ) {
+    throw new Error(
+      'Refusing to start: APP_BASE_URL must be an absolute http or https URL, ' +
+        'because invitation and recovery links are built from it. Set it to ' +
+        'the public web origin, for example https://app.example.com.',
+    );
+  }
+}
+
 export function configureApp(app: INestApplication): void {
   // Webhook signatures cover the exact bytes the sender signed (T5.05), so the
   // JSON parser keeps them on the request. The 2 MB parser ceiling stays above
