@@ -10,6 +10,11 @@
  * own chain and shows the service pages each tenant separately while the tenant
  * guard refuses the first tenant's user for the second.
  *
+ * It also seeds a user row of another identity provider with the same external
+ * subject before the supabase row, so the subject names two candidates and only
+ * a provider-scoped lookup can pick the supabase one (D-106). The sealed row's
+ * stored snapshot is then read back and must name the supabase user.
+ *
  * Run `npm run build:api` first: the probe imports the compiled services, so it
  * exercises the code the API runs. Every row it writes is rolled back; nothing
  * is kept and no secret is printed.
@@ -102,6 +107,7 @@ async function main() {
             const tenantA = randomUUID();
             const tenantB = randomUUID();
             const userId = randomUUID();
+            const otherUserId = randomUUID();
             const subject = randomUUID();
             const membershipId = randomUUID();
             const roleA = randomUUID();
@@ -124,6 +130,17 @@ async function main() {
                 enterpriseOrganizationId: orgId,
                 name: 'Probe tenant B',
                 slug: `probe-b-${tenantB.slice(0, 8)}`,
+              },
+            });
+            // The other provider is written first on purpose: a lookup by the
+            // subject alone has two candidates from here on (D-106).
+            await tx.user.create({
+              data: {
+                id: otherUserId,
+                provider: 'github',
+                externalSubject: subject,
+                emailNormalized: 'other@probe.test',
+                displayName: 'Other Provider',
               },
             });
             await tx.user.create({
@@ -181,6 +198,15 @@ async function main() {
 
             const initial = await query.listEvents(tenantA, { limit: 10 });
             const initialRow = initial.items[0];
+            // The write's own evidence: the sealed row, and the number of user
+            // rows that answer the bare subject.
+            const sealed = await tx.auditEvent.findFirst({
+              where: { action: 'audit.snapshot_probe', tenantId: tenantA },
+              select: { actorSnapshot: true },
+            });
+            const subjectRows = await tx.user.count({
+              where: { externalSubject: subject },
+            });
 
             await tx.user.update({
               where: { id: userId },
@@ -215,6 +241,10 @@ async function main() {
             const afterDelete = await query.listEvents(tenantA, { limit: 10 });
 
             throw new Rollback({
+              subjectRows,
+              snapshot: sealed?.actorSnapshot ?? null,
+              supabaseUserId: userId,
+              otherUserId,
               initial: {
                 name: initialRow?.actorName,
                 email: initialRow?.actorEmail,
@@ -256,6 +286,19 @@ async function main() {
       }
     })();
 
+    check('user rows sharing the subject', evidence.subjectRows, 2);
+    check(
+      'snapshot userId is the supabase row',
+      evidence.snapshot?.userId,
+      evidence.supabaseUserId,
+    );
+    check(
+      'snapshot userId is not the other provider',
+      evidence.snapshot?.userId === evidence.otherUserId,
+      false,
+    );
+    check('snapshot name', evidence.snapshot?.displayName, 'Ada Probe');
+    check('snapshot email', evidence.snapshot?.email, 'ada@probe.test');
     check('initial name', evidence.initial.name, 'Ada Probe');
     check('initial email', evidence.initial.email, 'ada@probe.test');
     check('initial roles', evidence.initial.roles, [ROLE_NAME]);
@@ -285,6 +328,9 @@ async function main() {
       `${PROBE}: deletion kept ${JSON.stringify(evidence.afterDelete.name)} / ${JSON.stringify(evidence.afterDelete.email)} / ${JSON.stringify(evidence.afterDelete.roles)}`,
     );
     console.log(
+      `${PROBE}: ${evidence.subjectRows} user rows shared the subject; the sealed snapshot names ${JSON.stringify(evidence.snapshot?.displayName)} / ${JSON.stringify(evidence.snapshot?.email)} / userId ${evidence.snapshot?.userId === evidence.supabaseUserId ? 'the supabase row' : 'NOT the supabase row'}`,
+    );
+    console.log(
       `${PROBE}: tenant guard refused the foreign tenant with status ${evidence.refused}`,
     );
     console.log(
@@ -303,7 +349,7 @@ async function main() {
       return;
     }
     console.log(
-      `${PROBE}: PASS - actor labels survived a rename, a role change and a deletion, the tenant guard refused the other tenant, and each read stayed in its own scope`,
+      `${PROBE}: PASS - actor labels survived a rename, a role change and a deletion, the snapshot named the supabase row while another provider held the same subject, the tenant guard refused the other tenant, and each read stayed in its own scope`,
     );
   } finally {
     await prisma.$disconnect();
