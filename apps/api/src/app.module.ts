@@ -8,6 +8,7 @@ import { CustomersModule } from './domains/customers/customers.module.js';
 import { AiAgentModule } from './domains/ai-agent/ai-agent.module.js';
 import { AnalyticsModule } from './domains/analytics/analytics.module.js';
 import { AuditQueryModule } from './domains/audit/audit-query.module.js';
+import { AuditExportModule } from './domains/audit/audit-export.module.js';
 import { IntegrationsModule } from './domains/integrations/integrations.module.js';
 import { KnowledgeModule } from './domains/knowledge/knowledge.module.js';
 import { WorkflowsModule } from './domains/workflows/workflows.module.js';
@@ -43,6 +44,8 @@ export const { ObserveModule, ObserveInstrument } = createObserveModule();
     AiAgentModule,
     AnalyticsModule,
     AuditQueryModule,
+    // T6.10 (D-60, INV-08): signed audit exports behind `audit.export`.
+    AuditExportModule,
     IntegrationsModule,
     KnowledgeModule,
     WorkflowsModule,

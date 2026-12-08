@@ -62,11 +62,15 @@ Create accounts only with explicit owner authorization. Do not paste credentials
 ## 4. Environment variables (canonical list of names)
 Names below are proposed categories for the initial implementation. Add or remove names only when the architecture actually uses them; never record real values here.
 
+The audit export signs with `AUDIT_SIGNING_KEY` and publishes `AUDIT_SIGNING_KEY_ID` with the public half (D-107). Generate the key once with `openssl genpkey -algorithm ed25519 -out audit-signing.pem`, keep it in the deployment secret store and name it, for example `audit-2026-12`. Rotation adds a new id: migration `0034_audit_export` makes `audit_signing_keys` append-only, so an artifact signed with the older key still verifies. A deployment without the pair answers 503 on the export route and changes nothing else. No canonical role holds `audit.export` until the owner records D-60, so the route answers 403 today (D-65).
+
 | Name | Used by | Secret | Where the real value lives |
 | --- | --- | --- | --- |
 | `NODE_ENV` | web/API/worker | no | runtime environment configuration |
 | `DATABASE_URL` | API/worker/migrations | yes | local ignored `.env`; CI/host secret store |
 | `APP_DATABASE_URL` | API runtime connection | yes, the least-privilege role | local ignored `.env`; deployment secret store; user `velaris_app` with a password set out of band (D-103) |
+| `AUDIT_SIGNING_KEY` | API audit export signing (D-107); PKCS#8 Ed25519 private key, as a literal PEM or on one line with `\n` escapes; when it is absent the export route answers 503 | yes | deployment secret store. It never enters the database, the repository or a log line; the database holds only the public key |
+| `AUDIT_SIGNING_KEY_ID` | API audit export signing: the published id of that key, 1 to 64 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` (D-107) | no | deployment environment configuration; the value is published with the artifact |
 | `REDIS_URL` | API/worker BullMQ ingestion queue (D-17); when absent the API keeps the in-process adapter, so it is optional for CI and unit tests | yes | local ignored `.env`; CI/host secret store |
 | `NEXT_PUBLIC_SUPABASE_URL` | Next.js browser client and server config | no, public project URL | public app config |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Next.js browser client (portal sign-in); `NEXT_PUBLIC_SUPABASE_ANON_KEY` is accepted as the same setting (T2.04) | no, publishable key; RLS is still required for any direct database exposure | public app config |
