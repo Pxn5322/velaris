@@ -81,6 +81,7 @@ model Tenant {
   toolDefinitions        AiToolDefinition[]
   toolApprovals          ToolApprovalRequest[]
   ticketAssignments      TicketAssignment[]
+  auditExports           AuditExportArtifact[]
 
   // Migration 0024_directory_text_search adds a pg_trgm GIN index on name
   // for the platform directory search (D-87). Prisma cannot model GIN or
@@ -296,6 +297,49 @@ model AuditRetentionPolicy {
   approvedAt  DateTime? @map("approved_at")
 
   @@map("audit_retention_policy")
+}
+
+/// One published Ed25519 signing key (T6.10; D-60, INV-08; D-107).
+/// The private key never enters the database: the deployment supplies it and
+/// only the key id and the public key are stored, so an artifact signed before
+/// a rotation still verifies afterwards. Migration 0034 makes the table
+/// append-only, so a key is added once and never rewritten or removed.
+model AuditSigningKey {
+  keyId     String   @id @map("key_id") @db.VarChar(64)
+  algorithm String   @default("ed25519") @db.VarChar(16)
+  publicKey String   @map("public_key") @db.Text
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("audit_signing_keys")
+}
+
+/// One signed audit export (T6.10; D-60, INV-08; D-107). `document` is the
+/// canonical body that was signed and `signature` is the detached base64
+/// Ed25519 signature over it. D-60 keeps the artifact for seven days, and
+/// migration 0034 refuses a row whose `expires_at` is later than that. Export
+/// bytes stay in PostgreSQL until D-61 approves private object storage.
+model AuditExportArtifact {
+  id          String   @id @default(uuid()) @db.Uuid
+  tenantId    String   @map("tenant_id") @db.Uuid
+  /// `tenant:<id>`; the same stable scope key the chain uses (D-60).
+  scopeKey    String   @map("scope_key") @db.VarChar(80)
+  keyId       String   @map("key_id") @db.VarChar(64)
+  signature   String   @db.Text
+  document    Json
+  eventCount  Int      @map("event_count")
+  firstSeq    BigInt?  @map("first_seq")
+  lastSeq     BigInt?  @map("last_seq")
+  headHash    String?  @map("head_hash") @db.Char(64)
+  requestedBy String   @map("requested_by") @db.VarChar(128)
+  requestId   String?  @map("request_id") @db.VarChar(128)
+  createdAt   DateTime @default(now()) @map("created_at")
+  expiresAt   DateTime @map("expires_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([expiresAt])
+  @@map("audit_export_artifacts")
 }
 
 /// E-revoked-token: a signed-out access token (and its Supabase session) that
