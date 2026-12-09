@@ -180,6 +180,146 @@ The sealed account is the last-resort platform owner used when no privileged app
 6. **Incident record and retirement.** Record lost, exposed or compromised parts in the incident record named in the evidence file and reseal or rotate immediately. Retire the account only through the approval table, with the retirement audited.
 7. **Verify:** the evidence file names both custodians, both successors, the safes, the provisioning date and the last test; the repository contains no custody name, secret or safe identifier.
 
+### 5.10 Signed audit export activation (D-60, D-107, T6.10)
+
+The signed export exists in code and stays closed. `POST /audit/exports`, `GET /audit/exports/:exportId` and `GET /audit/signing-keys` answer 403 for every caller, because no canonical role holds `audit.export` (D-65). This runbook opens them.
+
+Nothing in this runbook has run. Migration `0034_audit_export` is not applied to the development project, no signing key exists, and T6.10 stays unchecked. Run the steps in order on the development project first. A production run repeats steps 1 to 4 and step 6, with a separate key, a separate key id and the production database.
+
+**Before you start**
+- [ ] The owner recorded D-60 with the decision, the name and the date. Without that record, step 5 grants a capability that the policy has not approved.
+- [ ] `DATABASE_URL`, the owner credential that applies migrations, is in `.env`.
+- [ ] `APP_DATABASE_URL`, the `velaris_app` credential the API uses, is in `.env` (D-103). Without it the API falls back to the owner credential, and the least-privilege boundary is lost.
+- [ ] Render access to the `velaris-api` service (`srv-dbpe5arrjlhs73fm2or0`) and to its environment page.
+- [ ] A backup or snapshot of the development database, because migrations are forward-only.
+
+#### Step 1: generate the key
+
+Run this on an operator workstation, not in the repository directory, and never with the key path inside the working tree.
+
+```bash
+umask 077
+openssl genpkey -algorithm ed25519 -out "$HOME/audit-signing-2026-12.pem"
+openssl pkey -in "$HOME/audit-signing-2026-12.pem" -pubout -out "$HOME/audit-signing-2026-12.pub"
+```
+
+1. Choose the key id. It is 1 to 64 characters from the set `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, and it names the period, for example `audit-2026-12`.
+2. Keep the private key in the deployment secret store. Never commit it, paste it into a document, ticket or chat, or print it in a log line.
+3. Keep one offline copy of the private key until the last artifact it signed expires. The rotation section below sets that date.
+4. Do not add the public key to the repository. The API publishes it from the private key when the first export runs.
+
+#### Step 2: apply migration 0034
+
+Run this from the repository root with the owner credential. The migration adds `audit_signing_keys`, `audit_export_artifacts`, their triggers, the seven-day CHECK and the `velaris_app` grants.
+
+```bash
+node --env-file=.env ./node_modules/prisma/build/index.js migrate deploy
+node --env-file=.env ./node_modules/prisma/build/index.js migrate status
+```
+
+1. `migrate status` reports `0034_audit_export` applied and no pending migration.
+2. Confirm that both tables exist and that the key table refuses a rewrite. Expect `audit_signing_keys is append-only` from the second statement, and roll it back:
+
+```sql
+BEGIN;
+UPDATE "audit_signing_keys" SET "algorithm" = 'ed25519';
+ROLLBACK;
+```
+
+3. Confirm that `velaris_app` holds SELECT and INSERT on both tables and no UPDATE or DELETE. The grants come from this migration; do not add more.
+4. A migration that is not applied surfaces as an error on the first export, because the artifact row references a key table that does not exist. Apply the migration before step 4, and before any export.
+
+#### Step 3: set the Render variables
+
+Add both names to Render -> `velaris-api` -> Environment. A saved variable redeploys the service.
+
+| Variable | Value | Secret |
+| --- | --- | --- |
+| `AUDIT_SIGNING_KEY` | The PKCS#8 Ed25519 private key. Paste the PEM as it is, or as one line with `\n` escapes when the field rejects line breaks; `loadSigningKey` accepts both forms | yes |
+| `AUDIT_SIGNING_KEY_ID` | The id from step 1, for example `audit-2026-12` | no, it is published with every artifact |
+
+1. Wait for the deploy to report live, then read the service log for a startup failure. A key that is not PKCS#8 Ed25519 or an id outside the pattern does not stop the boot; it makes the export answer 503.
+2. Do not add either name to Vercel or to the web build. The browser never signs and never needs the key.
+3. Do not add either name to a `.env` file that is tracked, and do not write the private key into `apps/api/.env` on a shared machine.
+
+#### Step 4: GitHub variables
+
+No new GitHub secret or variable is needed to activate the export.
+
+1. The nightly audit workflow (`.github/workflows/audit-jobs.yml`) keeps its existing `DATABASE_URL` repository secret. That job runs `npm run audit:partitions` and `npm run audit:verify`, which read the chain tables and never sign an export, so this change does not touch it.
+2. Do not add `AUDIT_SIGNING_KEY` as a repository secret, an Actions variable or an environment variable. No workflow signs an export, and a second copy only widens the exposure.
+3. Do not add `AUDIT_SIGNING_KEY_ID` either. It is not a secret, but no workflow publishes it, so a copy in Actions would have no reader.
+4. If a future workflow must create an export, record a decision first, scope the secret to an environment with required reviewers, and rotate the key after that job is retired.
+
+#### Step 5: assign `audit.export` after D-60 is recorded
+
+The role map is code, not data: `apps/api/src/domains/permissions/role-permissions.ts`.
+
+1. **Recommended: `R-enterprise-admin` only.** An export is a copy of the retained history that leaves the platform, and D-60 keeps `audit.export` separate from `audit.read` for that reason. The enterprise administrator already holds `audit.read`; the tenant administrator keeps it without `audit.export`, so a tenant cannot take its own history out before the owner decides that it may. The route still limits every read to the caller's tenant membership, so the platform grant does not widen the data any single caller can read.
+2. **Alternative: also `R-tenant-admin`.** Add it only when the owner records that a tenant administrator may export its own tenant without a platform operator. The tenant scope check already refuses another tenant, so the change is one list entry.
+3. Change the map: add `P.AUDIT_EXPORT` to the chosen list and update the comment above those lists, which still says the code stays unassigned.
+4. Update the permission spec so the enterprise-administrator count moves by one, the tenant-administrator denial of `audit.export` stays asserted when step 1 is the only change, and the route case for a caller without the code still answers 403.
+5. Run the focused permission and export specs, then `npm run test`, `npm run typecheck`, `npm run lint`, `npm run format:check`, `npm run build:api` and `npm run inventory:check`. Merge through a branch and let CI pass before step 6.
+6. Record the assignment as a decision row: which role, which date, who approved it and the alternative that was not taken.
+
+#### Step 6: verify the activation
+
+Use a synthetic tenant with at least one sealed audit row, and the account that holds the new code. Set `$TOKEN` and `$TENANT_ID` in the shell; never paste a token into a document.
+
+```bash
+# 1. Create an export. Expect 201 with verified true and a signature.
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"limit":100}' \
+  "https://velaris-api-aral.onrender.com/audit/exports?tenantId=$TENANT_ID"
+
+# 2. Read it back. Expect 200, the same signature and the published key id.
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "https://velaris-api-aral.onrender.com/audit/exports/<exportId>?tenantId=$TENANT_ID"
+
+# 3. Read the published keys. Expect the key id and its SPKI public key.
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "https://velaris-api-aral.onrender.com/audit/signing-keys?tenantId=$TENANT_ID"
+
+# 4. Repeat step 1 as a tenant administrator. Expect 403.
+```
+
+Then verify the signature outside the API. The 201 answer carries the signed `document`, the `signature` and the `keyId`, and no public key. Save the `document` as `export.json` and the `signature` as `export.sig`. Find the `keyId` in the answer of step 3 and save its `publicKey` as `export.pub`. Run `npm run build:api`, then use the compiled helper from the repository root:
+
+```bash
+node --input-type=module -e 'import {verifyAuditExport} from "./apps/api/dist/domains/audit/audit-signing.js";import {readFileSync} from "node:fs";const doc=JSON.parse(readFileSync("export.json","utf8"));console.log(verifyAuditExport(doc,readFileSync("export.sig","utf8").trim(),readFileSync("export.pub","utf8")));'
+```
+
+Expect `true`. A `false` means the body, the signature or the key changed after signing; do not treat the artifact as evidence.
+
+Record the key id, the deploy id, the migration status line, the four HTTP answers, the offline result and the time in `docs/TESTING.md` and the run-log row. The exports created here expire seven days later, and no cleanup step is needed.
+
+#### Rotation and key compromise
+
+1. Generate a new key and a new id (`umask 077`, step 1).
+2. Replace `AUDIT_SIGNING_KEY` and `AUDIT_SIGNING_KEY_ID` in Render and let the service redeploy.
+3. Create one export and confirm that its `keyId` is the new id and its `verified` is `true`.
+4. Leave the old row in `audit_signing_keys`. It is append-only and earlier artifacts still verify against it.
+5. Keep the retired private key offline only until the last artifact it signed expires, at most seven days after the rotation. Then destroy the copy and record the date. Do not delete a row from either export table to retire a key.
+6. On suspected compromise, rotate at once, record an incident, and treat every artifact signed by the retired id as suspect. The signature still proves the bytes, but not who held the key.
+
+#### Refusals and what each one means
+
+| Symptom (exact answer) | Likely cause | Fix |
+| --- | --- | --- |
+| 403 for every role, including the enterprise administrator | `audit.export` is not in the role map | Step 5 |
+| 503 `Audit signing key is not configured` | `AUDIT_SIGNING_KEY` or `AUDIT_SIGNING_KEY_ID` is absent, blank, not PKCS#8 Ed25519, or the id breaks the 1 to 64 character pattern | Set both variables; check the id characters |
+| 500 with a foreign-key error naming `audit_export_artifacts_key_id` | Migration `0034_audit_export` is not applied | Step 2 |
+| 500 with `audit_export_artifacts_ttl` | The stored expiry is later than seven days after creation | Keep the seven-day period; a longer one needs a migration and a decision |
+| 410 `Audit export has expired` | The artifact is older than seven days | Expected; create a new export |
+| 403 `Audit export belongs to another tenant` | The artifact id belongs to another tenant | Expected; the tenant check runs before the expiry check on purpose |
+| `P0001 audit_signing_keys is append-only` | An UPDATE, DELETE or TRUNCATE was attempted on the key table | Rotate by adding a key; never rewrite one |
+
+#### Rollback
+
+Remove both Render variables and redeploy. New exports then answer 503 and write nothing. Stored artifacts still download and verify, because a download reads the stored public key and never the private key, and every artifact expires within seven days of its creation. Do not delete rows from either table and do not reverse the migration to roll back.
+
+This runbook does not approve the retention period, does not run a purge, does not set `APP_DATABASE_URL` and does not tick T6.10. Those stay with the owner and with D-60.
+
 ## 6. CI, hosting, domains
 - CI jobs (all verified): .github/workflows/ci.yml runs docs check, lint, type-check, unit tests, build and the npm audit gate on every push and PR; .github/workflows/e2e.yml runs the Playwright landing journeys; .github/workflows/merge-gate.yml blocks direct commits to master and pull requests without owner approval.
 - Hosting: Vercel hosts `apps/web` and Render hosts `apps/api` in Singapore. The current Supabase project is in `ap-northeast-1` (Tokyo), so the API crosses regions. A free-plan candidate project in `ap-southeast-1` (Singapore) was built from the nine tracked migrations on 2026-11-10 and measured over the 200 ms budget (section 6.4); the previous `DATABASE_URL` was restored. The current deployment is the single environment (D-37). Section 6.3 records the origins, settings and manual steps. Vercel Hobby and the Render free instance are development plans, not production commitments.
